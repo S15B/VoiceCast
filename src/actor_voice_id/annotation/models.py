@@ -159,6 +159,8 @@ def review_manifest_record(
         "recording_id": clip["recording_id"],
         "proposal_id": review["basis_proposal_id"],
         "segments": review["segments"],
+        "start_trimmed": bool(review.get("start_trimmed", False)),
+        "end_trimmed": bool(review.get("end_trimmed", False)),
         "role_id": review["role_id"],
         "actor_id": review["actor_id"],
         "role_evidence": review["role_evidence"],

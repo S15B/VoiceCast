@@ -221,6 +221,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     basis_proposal_id TEXT NOT NULL,
     basis_proposal_hash TEXT NOT NULL,
     segments_json TEXT NOT NULL,
+    start_trimmed INTEGER,
+    end_trimmed INTEGER,
     role_id TEXT NOT NULL DEFAULT '',
     actor_id TEXT NOT NULL DEFAULT '',
     role_evidence TEXT NOT NULL DEFAULT '',
@@ -233,6 +235,12 @@ CREATE TABLE IF NOT EXISTS reviews (
     updated_at TEXT NOT NULL,
     FOREIGN KEY (clip_id) REFERENCES clips(clip_id),
     FOREIGN KEY (basis_proposal_id) REFERENCES proposals(proposal_id)
+);
+
+CREATE TABLE IF NOT EXISTS skipped_clips (
+    clip_id TEXT PRIMARY KEY,
+    skipped_at TEXT NOT NULL,
+    FOREIGN KEY (clip_id) REFERENCES clips(clip_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_text_revisions_current
@@ -269,6 +277,32 @@ def initialize(db_path: str | Path) -> None:
     try:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA_SQL)
+        review_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(reviews)").fetchall()
+        }
+        if "start_trimmed" not in review_columns:
+            connection.execute("ALTER TABLE reviews ADD COLUMN start_trimmed INTEGER")
+        if "end_trimmed" not in review_columns:
+            connection.execute("ALTER TABLE reviews ADD COLUMN end_trimmed INTEGER")
+        connection.execute(
+            """
+            UPDATE reviews SET
+                start_trimmed = COALESCE(
+                    start_trimmed,
+                    (SELECT p.start_trimmed FROM proposals p
+                     WHERE p.proposal_id = reviews.basis_proposal_id),
+                    0
+                ),
+                end_trimmed = COALESCE(
+                    end_trimmed,
+                    (SELECT p.end_trimmed FROM proposals p
+                     WHERE p.proposal_id = reviews.basis_proposal_id),
+                    0
+                )
+            WHERE start_trimmed IS NULL OR end_trimmed IS NULL
+            """
+        )
         row = connection.execute(
             "SELECT value FROM metadata WHERE key = 'schema_version'"
         ).fetchone()

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import html
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -14,10 +17,20 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from .library import AnnotationLibrary
 from .models import AnnotationError, AnnotationImportError, AnnotationNotFoundError
+from .playback import DEFAULT_CONTEXT_SECONDS, MAX_CONTEXT_SECONDS, render_playback_wav
 
 
 def _esc(value: Any) -> str:
     return html.escape("" if value is None else str(value), quote=True)
+
+
+def _json_for_script(value: Any) -> str:
+    return (
+        json.dumps(value, ensure_ascii=False, sort_keys=True)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
 
 
 def _split_lines(value: Any) -> list[str]:
@@ -41,6 +54,21 @@ def _split_sections(value: Any) -> list[str] | None:
         if cleaned and cleaned not in parts:
             parts.append(cleaned)
     return parts or None
+
+
+def _target_kind_filter(value: Any) -> str | None:
+    return value if value in ("direct_speech", "paragraph") else None
+
+
+def _form_bool(form: dict[str, str], key: str) -> bool | None:
+    if key not in form:
+        return None
+    raw = str(form.get(key, "")).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off", ""):
+        return False
+    raise AnnotationError(f"{key} must be boolean")
 
 
 def _format_seconds(value: Any) -> str:
@@ -154,7 +182,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 form.stack { display: grid; gap: 0.75rem; }
 .field { display: grid; gap: 0.25rem; }
 .field label { font-weight: 650; }
-input[type=text], input[type=number], textarea {
+input[type=text], input[type=number], select, textarea {
   width: 100%;
   border: 1px solid #bfb7a8;
   border-radius: 7px;
@@ -183,6 +211,21 @@ mark { background: #ffe28a; color: inherit; padding: 0.02em 0.1em; border-radius
 .meta-grid dd { margin: 0 0 0.5rem; }
 .pager { display: flex; gap: 0.75rem; align-items: center; margin-top: 0.8rem; flex-wrap: wrap; }
 .inline-form { display: inline; }
+.review-nav { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; margin: 0.8rem 0; }
+.review-nav .progress { margin-left: auto; color: var(--muted); }
+.segment-editor input[type=number] { width: 8.5rem; }
+.segment-editor td { vertical-align: middle; }
+.segment-editor .source-meta { color: var(--muted); font-size: 0.82rem; }
+.playback-controls { display: flex; gap: 0.6rem; align-items: end; flex-wrap: wrap; margin: 0.9rem 0; }
+.playback-controls .field { max-width: 12rem; }
+.meta-flags { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin: 0.8rem 0; }
+.meta-flags label { display: inline-flex; gap: 0.4rem; align-items: center; font-weight: 600; }
+.filters { display: flex; gap: 0.75rem; align-items: end; flex-wrap: wrap; }
+.filters .field { min-width: 180px; }
+#review-player { width: 100%; margin-top: 0.6rem; }
+.playback-plan { margin: 0.6rem 0 0; padding-left: 1.2rem; }
+.playback-plan li { margin: 0.2rem 0; }
+.disabled-button { opacity: 0.55; pointer-events: none; }
 @media (max-width: 700px) {
   table { display: block; overflow-x: auto; }
   main { padding: 0.8rem; }
@@ -215,6 +258,7 @@ def _page(
     <div class="wrap">
       <a class="brand" href="/library">Actor Voice Annotation</a>
       <a href="/library">Библиотека</a>
+      <a href="/review">Разметка</a>
       <a href="/queue">Очередь</a>
       <a href="/import">Импорт</a>
     </div>
@@ -383,7 +427,8 @@ def _render_library(library: AnnotationLibrary, notice: str | None = None) -> by
 <h1>Локальная библиотека разметки</h1>
 <p class="muted">Рабочий каталог: <span class="mono">{_esc(summary['workspace'])}</span> ·
 манифесты: <span class="mono">{_esc(summary['manifests_dir'])}</span></p>
-<p><a class="button" href="/import">Импортировать выравнивание</a>
+<p><a class="button" href="/review">Продолжить разметку</a>
+<a class="button secondary" href="/import">Импортировать выравнивание</a>
 <a class="button secondary" href="/queue">Открыть очередь</a></p>
 <div class="grid">
   <div class="stat"><div class="value">{_esc(counts['queue_items'])}</div><div class="label">В активной очереди</div></div>
@@ -485,10 +530,11 @@ def _render_queue(
     query: dict[str, str],
 ) -> bytes:
     scope = query.get("scope", "active")
-    if scope not in {"active", "retained", "changed", "reviewed", "all"}:
+    if scope not in {"active", "skipped", "retained", "changed", "reviewed", "all"}:
         scope = "active"
     volume_id = query.get("volume_id") or None
     recording_id = query.get("recording_id") or None
+    target_kind = _target_kind_filter(query.get("target_kind"))
     try:
         offset = max(0, int(query.get("offset", "0")))
     except ValueError:
@@ -502,6 +548,7 @@ def _render_queue(
             scope=scope,
             volume_id=volume_id,
             recording_id=recording_id,
+            target_kind=target_kind,
             limit=limit,
             offset=offset,
         )
@@ -514,6 +561,8 @@ def _render_queue(
             params["volume_id"] = volume_id
         if recording_id:
             params["recording_id"] = recording_id
+        if target_kind:
+            params["target_kind"] = target_kind
         params["limit"] = str(limit)
         active = " active" if key == scope else ""
         return f'<a class="button secondary{active}" href="/queue?{urlencode(params)}">{_esc(label)}</a>'
@@ -527,7 +576,9 @@ def _render_queue(
             badges.append(_badge("unreviewed", "neutral"))
         if item["proposal_changed"]:
             badges.append(_badge("proposal changed", "warn"))
-        if not item["queue_eligible"]:
+        if item.get("skipped"):
+            badges.append(_badge("skipped", "warn"))
+        if not item["queue_eligible"] and not item.get("skipped"):
             badges.append(_badge(item["latest_state"], "bad"))
         if item["start_trimmed"]:
             badges.append(_badge("start trimmed", "info"))
@@ -536,7 +587,10 @@ def _render_queue(
         if item["cross_file"]:
             badges.append(_badge("cross-file", "info"))
         position = item.get("queue_position") or "—"
+        target_params = {"target_kind": target_kind} if target_kind else {}
         target_href = f"/targets/{quote(item['clip_id'])}"
+        if target_params:
+            target_href += "?" + urlencode(target_params)
         rows_html.append(
             "<tr>"
             f"<td>{_esc(position)}</td>"
@@ -566,6 +620,8 @@ def _render_queue(
             prev_params["volume_id"] = volume_id
         if recording_id:
             prev_params["recording_id"] = recording_id
+        if target_kind:
+            prev_params["target_kind"] = target_kind
         pager_parts.append(f'<a class="button secondary" href="/queue?{urlencode(prev_params)}">← Назад</a>')
     if offset + limit < total:
         next_params = {"scope": scope, "offset": str(offset + limit), "limit": str(limit)}
@@ -573,21 +629,62 @@ def _render_queue(
             next_params["volume_id"] = volume_id
         if recording_id:
             next_params["recording_id"] = recording_id
+        if target_kind:
+            next_params["target_kind"] = target_kind
         pager_parts.append(f'<a class="button secondary" href="/queue?{urlencode(next_params)}">Вперёд →</a>')
     pager_parts.append(
         f'<span class="muted">Показано {offset + 1 if total else 0}–{min(offset + limit, total)} из {total}</span>'
     )
+    kind_labels = {
+        "direct_speech": "Только прямая речь",
+        "paragraph": "Остальные (абзацы)",
+    }
+    kind_options = [
+        f'<option value=""{(" selected" if not target_kind else "")}>Все типы</option>',
+        f'<option value="direct_speech"{(" selected" if target_kind == "direct_speech" else "")}>Только прямая речь</option>',
+        f'<option value="paragraph"{(" selected" if target_kind == "paragraph" else "")}>Остальные (абзацы)</option>',
+    ]
+    filter_hidden = [
+        f'<input type="hidden" name="scope" value="{_esc(scope)}">',
+        f'<input type="hidden" name="limit" value="{limit}">',
+    ]
+    if volume_id:
+        filter_hidden.append(f'<input type="hidden" name="volume_id" value="{_esc(volume_id)}">')
+    if recording_id:
+        filter_hidden.append(f'<input type="hidden" name="recording_id" value="{_esc(recording_id)}">')
+    reset_params = {"scope": scope, "limit": str(limit)}
+    if volume_id:
+        reset_params["volume_id"] = volume_id
+    if recording_id:
+        reset_params["recording_id"] = recording_id
+    resume_params = {"target_kind": target_kind} if target_kind else {}
+    resume_href = "/review" + (f"?{urlencode(resume_params)}" if resume_params else "")
+    filter_form = f"""
+<form class="panel filters" method="get" action="/queue">
+  {''.join(filter_hidden)}
+  <div class="field">
+    <label for="target_kind">Тип цели</label>
+    <select id="target_kind" name="target_kind">{''.join(kind_options)}</select>
+  </div>
+  <button type="submit">Применить</button>
+  <a class="button secondary" href="/queue?{urlencode(reset_params)}">Сбросить</a>
+</form>
+"""
     body = f"""
 <h1>Очередь проверки</h1>
 <p class="muted">Область: <span class="mono">{_esc(scope)}</span>
 {(' · том ' + _esc(volume_id)) if volume_id else ''}
-{(' · запись ' + _esc(recording_id)) if recording_id else ''}</p>
+{(' · запись ' + _esc(recording_id)) if recording_id else ''}
+{(' · тип ' + _esc(kind_labels.get(target_kind, target_kind))) if target_kind else ''}</p>
+<p><a class="button" href="{resume_href}">Продолжить с первого непроверенного</a></p>
+{filter_form}
 <div class="grid">
   <div class="stat"><div class="value">{_esc(queue_data['active_total'])}</div><div class="label">В активной очереди</div></div>
   <div class="stat"><div class="value">{_esc(queue_data['reviewed_total'])}</div><div class="label">Проверено</div></div>
   <div class="stat"><div class="value">{_esc(queue_data['unreviewed_total'])}</div><div class="label">Осталось</div></div>
+  <div class="stat"><div class="value">{_esc(queue_data['skipped_total'])}</div><div class="label">Пропущено</div></div>
 </div>
-<p class="pager">{''.join(scope_link(label, key) for label, key in [('Активная', 'active'), ('Сохранённые / not found', 'retained'), ('Изменённые предложения', 'changed'), ('Проверенные', 'reviewed'), ('Все', 'all')])}</p>
+<p class="pager">{''.join(scope_link(label, key) for label, key in [('Активная', 'active'), ('Пропущенные', 'skipped'), ('Сохранённые / not found', 'retained'), ('Изменённые предложения', 'changed'), ('Проверенные', 'reviewed'), ('Все', 'all')])}</p>
 {table_html}
 <div class="pager">{''.join(pager_parts)}</div>
 """
@@ -624,13 +721,350 @@ def _render_segment_table(segments: list[dict[str, Any]], *, raw_segments: list[
     )
 
 
-def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
+def _format_edit_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return f"{number:.3f}" if math.isfinite(number) else str(value)
+    return str(value)
+
+
+def _segment_info_lookup(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    candidates: list[Any] = []
+    review = detail.get("review")
+    if isinstance(review, dict):
+        candidates.append(review.get("segment_details"))
+    proposal = detail.get("current_proposal")
+    if isinstance(proposal, dict):
+        candidates.append(proposal.get("segment_details"))
+    basis = detail.get("basis_proposal")
+    if isinstance(basis, dict):
+        candidates.append(basis.get("segment_details"))
+    for candidate in candidates:
+        if not isinstance(candidate, list):
+            continue
+        for segment in candidate:
+            if not isinstance(segment, dict):
+                continue
+            source_id = segment.get("source_audio_id")
+            if isinstance(source_id, str) and source_id not in lookup:
+                lookup[source_id] = segment
+    return lookup
+
+
+def _render_boundary_editor(
+    detail: dict[str, Any],
+    segments: list[dict[str, Any]],
+    *,
+    start_trimmed: bool = False,
+    end_trimmed: bool = False,
+    has_error: bool = False,
+    view_target_kind: str | None = None,
+    can_skip: bool = True,
+) -> str:
+    clip_id = detail["clip"]["clip_id"]
+    lookup = _segment_info_lookup(detail)
+    rows: list[str] = []
+    for index, segment in enumerate(segments):
+        segment = segment if isinstance(segment, dict) else {}
+        source_id = str(segment.get("source_audio_id") or "")
+        info = lookup.get(source_id, {})
+        file_name = info.get("file_name") or info.get("audio_file") or source_id or "—"
+        local_path = info.get("local_path") or ""
+        duration = info.get("duration_seconds")
+        duration_attr = (
+            f' max="{_esc(f"{float(duration):.6f}")}"'
+            if isinstance(duration, (int, float)) and math.isfinite(float(duration))
+            else ""
+        )
+        start_value = _format_edit_value(segment.get("start_sec"))
+        end_value = _format_edit_value(segment.get("end_sec"))
+        rows.append(
+            f'<tr class="segment-editor-row" data-source-audio-id="{_esc(source_id)}">'
+            f'<td>{index + 1}</td>'
+            f'<td><span class="mono">{_esc(file_name)}</span>'
+            f'<div class="source-meta mono">{_esc(source_id)}</div>'
+            f'<div class="source-meta mono">{_esc(local_path)}</div></td>'
+            f'<td class="mono">{_format_seconds(duration)}</td>'
+            f'<td><input type="hidden" name="segment_{index}_source_audio_id" value="{_esc(source_id)}">'
+            f'<input type="number" name="segment_{index}_start_sec" data-field="start" '
+            f'step="any" min="0"{duration_attr} required value="{_esc(start_value)}"></td>'
+            f'<td><input type="number" name="segment_{index}_end_sec" data-field="end" '
+            f'step="any" min="0"{duration_attr} required value="{_esc(end_value)}"></td>'
+            f'<td>{_esc(info.get("availability") or "—")}</td>'
+            "</tr>"
+        )
+    table_html = (
+        '<table class="segments segment-editor"><thead><tr><th>#</th><th>Источник</th>'
+        "<th>Длительность</th><th>Начало, с</th><th>Конец, с</th><th>Доступность</th>"
+        "</tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table>"
+        if rows
+        else '<p class="warning">В редакторе нет сегментов.</p>'
+    )
+    target_base = f"/api/targets/{quote(clip_id)}"
+    clip_url = f"{target_base}/playback.wav?{urlencode({'mode': 'clip'})}"
+    context_params = {
+        "mode": "context",
+        "context_sec": f"{DEFAULT_CONTEXT_SECONDS:g}",
+    }
+    context_url = f"{target_base}/playback.wav?{urlencode(context_params)}"
+    restore_params: dict[str, str] = {"restore": "proposal"}
+    if view_target_kind:
+        restore_params["target_kind"] = view_target_kind
+    restore_url = f"/targets/{quote(clip_id)}?{urlencode(restore_params)}"
+    view_kind_input = (
+        f'<input type="hidden" name="view_target_kind" value="{_esc(view_target_kind)}">'
+        if view_target_kind
+        else ""
+    )
+    start_checked = " checked" if start_trimmed else ""
+    end_checked = " checked" if end_trimmed else ""
+    skip_button = (
+        f'<button type="submit" name="after" value="next" '
+        f'formaction="/targets/{quote(clip_id)}/skip" formmethod="post" '
+        f'class="secondary" data-preserve-scroll="1">Пропустить</button>'
+        if can_skip
+        else ""
+    )
+    script = f"""
+<script>
+(() => {{
+  const clipId = {_json_for_script(clip_id)};
+  const pageHasError = {_json_for_script(has_error)};
+  const player = document.getElementById('review-player');
+  const statusEl = document.getElementById('playback-status');
+  const planEl = document.getElementById('playback-plan');
+  const contextInput = document.getElementById('context-seconds');
+  const rows = Array.from(document.querySelectorAll('.segment-editor-row'));
+  const SCROLL_KEY = 'annotation-review-scroll';
+  const roleLabels = {{
+    clip: 'Клип',
+    context_before: 'Контекст до',
+    context_after: 'Контекст после'
+  }};
+
+  function captureScrollState() {{
+    try {{
+      const editor = document.getElementById('boundary-editor');
+      if (editor) {{
+        const rect = editor.getBoundingClientRect();
+        if (rect.bottom > 0 && rect.top < window.innerHeight) {{
+          sessionStorage.setItem(SCROLL_KEY, JSON.stringify({{
+            anchor: 'boundary-editor',
+            offset: rect.top
+          }}));
+          return;
+        }}
+      }}
+      sessionStorage.setItem(SCROLL_KEY, JSON.stringify({{y: window.scrollY}}));
+    }} catch (_) {{}}
+  }}
+
+  function restoreScrollState() {{
+    try {{
+      const raw = sessionStorage.getItem(SCROLL_KEY);
+      if (!raw) return;
+      sessionStorage.removeItem(SCROLL_KEY);
+      if (pageHasError) return;
+      const position = JSON.parse(raw);
+      requestAnimationFrame(() => {{
+        if (position.anchor) {{
+          const anchor = document.getElementById(position.anchor);
+          if (anchor) {{
+            const y = anchor.getBoundingClientRect().top + window.scrollY + Number(position.offset || 0);
+            window.scrollTo(0, Math.max(0, y));
+            return;
+          }}
+        }}
+        window.scrollTo(0, Math.max(0, Number(position.y || 0)));
+      }});
+    }} catch (_) {{}}
+  }}
+
+  restoreScrollState();
+  document.querySelectorAll('[data-preserve-scroll="1"]').forEach((button) => {{
+    button.addEventListener('click', captureScrollState);
+  }});
+
+  function collectSegments() {{
+    return rows.map((row) => {{
+      const startInput = row.querySelector('[data-field="start"]');
+      const endInput = row.querySelector('[data-field="end"]');
+      const parseValue = (input) => input.value.trim() === '' ? null : Number(input.value);
+      return {{
+        source_audio_id: row.dataset.sourceAudioId || '',
+        start_sec: parseValue(startInput),
+        end_sec: parseValue(endInput)
+      }};
+    }});
+  }}
+
+  function renderPlan(plan) {{
+    planEl.replaceChildren();
+    const list = document.createElement('ol');
+    list.className = 'playback-plan';
+    for (const segment of plan.segments || []) {{
+      const item = document.createElement('li');
+      const role = roleLabels[segment.role] || segment.role || 'Сегмент';
+      const name = segment.file_name || segment.source_audio_id || 'источник';
+      const start = Number(segment.start_sec).toFixed(3);
+      const end = Number(segment.end_sec).toFixed(3);
+      item.textContent = `${{role}}: ${{name}} · ${{start}}–${{end}} с`;
+      list.appendChild(item);
+    }}
+    planEl.appendChild(list);
+    for (const warning of plan.warnings || []) {{
+      const note = document.createElement('div');
+      note.className = 'warning';
+      note.textContent = warning;
+      planEl.appendChild(note);
+    }}
+  }}
+
+  async function play(mode) {{
+    const contextSeconds = Number(contextInput.value);
+    statusEl.textContent = mode === 'context' ? 'Готовим контекст…' : 'Готовим клип…';
+    try {{
+      const response = await fetch(`/api/targets/${{encodeURIComponent(clipId)}}/playback-plan`, {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{
+          mode,
+          context_sec: contextSeconds,
+          segments: collectSegments()
+        }})
+      }});
+      const data = await response.json();
+      if (!response.ok) {{
+        throw new Error(data.error || 'Не удалось подготовить предпрослушивание');
+      }}
+      renderPlan(data);
+      statusEl.textContent = `Длительность предпрослушивания: ${{Number(data.duration_sec).toFixed(3)}} с`;
+      player.src = data.audio_url;
+      player.load();
+      try {{
+        await player.play();
+      }} catch (playError) {{
+        statusEl.textContent += ' · Нажмите ▶ в плеере для запуска.';
+      }}
+    }} catch (error) {{
+      statusEl.textContent = error.message || String(error);
+    }}
+  }}
+
+  for (const [id, mode] of [['play-clip', 'clip'], ['play-context', 'context']]) {{
+    const link = document.getElementById(id);
+    if (link) {{
+      link.addEventListener('click', (event) => {{
+        event.preventDefault();
+        play(mode);
+      }});
+    }}
+  }}
+
+  player.addEventListener('error', () => {{
+    statusEl.textContent = 'Не удалось воспроизвести подготовленный WAV.';
+  }});
+}})();
+</script>
+"""
+    return f"""
+<div class="panel" id="boundary-editor">
+  <h2>Границы и предпрослушивание</h2>
+  <p class="muted">Изменяйте начало и конец каждого сегмента. Кнопки прослушивания используют текущие значения полей, включая несохранённые правки.</p>
+  <form id="boundary-form" method="post" action="/targets/{quote(clip_id)}/review">
+    <input type="hidden" name="segment_count" value="{len(segments)}">
+    {view_kind_input}
+    {table_html}
+    <div class="meta-flags">
+      <input type="hidden" name="start_trimmed" value="0">
+      <label><input type="checkbox" name="start_trimmed" value="1"{start_checked}> Начало обрезано (start_trimmed)</label>
+      <input type="hidden" name="end_trimmed" value="0">
+      <label><input type="checkbox" name="end_trimmed" value="1"{end_checked}> Конец обрезан (end_trimmed)</label>
+    </div>
+    <div class="playback-controls">
+      <div class="field">
+        <label for="context-seconds">Контекст до/после, с</label>
+        <input id="context-seconds" type="number" min="0" max="{MAX_CONTEXT_SECONDS:g}" step="0.1" value="{DEFAULT_CONTEXT_SECONDS:g}">
+      </div>
+      <a id="play-clip" class="button secondary" href="{clip_url}">Прослушать клип</a>
+      <a id="play-context" class="button secondary" href="{context_url}">Прослушать с контекстом</a>
+      <a class="button secondary" href="{restore_url}">Восстановить границы предложения</a>
+    </div>
+    <audio id="review-player" controls preload="none"></audio>
+    <p id="playback-status" class="muted">Предпрослушивание использует текущие значения полей, включая несохранённые изменения.</p>
+    <div id="playback-plan"></div>
+    <div class="pager">
+      <button type="submit" name="after" value="stay">Сохранить</button>
+      <button type="submit" name="after" value="next" data-preserve-scroll="1">Сохранить и далее</button>
+      {skip_button}
+    </div>
+  </form>
+</div>
+{script}
+"""
+
+
+def _render_target(
+    detail: dict[str, Any],
+    notice: str | None = None,
+    *,
+    error: str | None = None,
+    restore_proposal: bool = False,
+    edited_segments: list[dict[str, Any]] | None = None,
+    edited_trim_flags: tuple[bool, bool] | None = None,
+    view_target_kind: str | None = None,
+) -> bytes:
     clip = detail["clip"]
     section = detail["section"]
     target = detail["target"]
     neighbors = detail["neighbors"]
     proposal = detail["current_proposal"]
     review = detail["review"]
+    queue_context = detail["queue"]
+    view_target_kind = _target_kind_filter(view_target_kind)
+
+    def target_url(clip_target_id: str) -> str:
+        if not view_target_kind:
+            return f"/targets/{quote(clip_target_id)}"
+        return f"/targets/{quote(clip_target_id)}?{urlencode({'target_kind': view_target_kind})}"
+
+    view_kind_form_input = (
+        f'<input type="hidden" name="view_target_kind" value="{_esc(view_target_kind)}">'
+        if view_target_kind
+        else ""
+    )
+
+    def navigation_button(label: str, target: str | None, *, primary: bool = False) -> str:
+        classes = "button" if primary else "button secondary"
+        if target:
+            return f'<a class="{classes}" href="{target_url(target)}">{_esc(label)}</a>'
+        return f'<span class="{classes} disabled-button">{_esc(label)}</span>'
+
+    if queue_context["eligible"]:
+        progress_text = (
+            f"Позиция {queue_context['position']} из {queue_context['total']} · "
+            f"проверено {queue_context['reviewed']} · осталось {queue_context['unreviewed']}"
+        )
+    else:
+        progress_text = (
+            f"Вне активной очереди · в очереди {queue_context['total']} · "
+            f"проверено {queue_context['reviewed']}"
+        )
+    nav_html = f"""
+<div class="review-nav">
+  {navigation_button("← Предыдущая", queue_context.get("previous_clip_id"))}
+  {navigation_button("Первый непроверенный", queue_context.get("first_unreviewed_clip_id"), primary=True)}
+  {navigation_button("Следующая →", queue_context.get("next_clip_id"))}
+  <span class="progress">{_esc(progress_text)}</span>
+</div>
+"""
 
     previous_html = ""
     if neighbors.get("previous"):
@@ -658,16 +1092,29 @@ def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
         badges.append(_badge(f"reviewed r{review['review_revision']}", "ok"))
     else:
         badges.append(_badge("unreviewed", "neutral"))
+    if queue_context.get("skipped"):
+        badges.append(_badge("skipped", "warn"))
     if detail["proposal_changed"]:
         badges.append(_badge("proposal changed", "warn"))
-    if proposal and proposal["start_trimmed"]:
+    effective_start_trimmed = bool(
+        review.get("start_trimmed") if review else (proposal and proposal.get("start_trimmed"))
+    )
+    effective_end_trimmed = bool(
+        review.get("end_trimmed") if review else (proposal and proposal.get("end_trimmed"))
+    )
+    if effective_start_trimmed:
         badges.append(_badge("start trimmed", "info"))
-    if proposal and proposal["end_trimmed"]:
+    if effective_end_trimmed:
         badges.append(_badge("end trimmed", "info"))
     if proposal and len(proposal["segments"]) > 1:
         badges.append(_badge("cross-file", "info"))
 
     warnings = []
+    if queue_context.get("skipped"):
+        warnings.append(
+            '<div class="warning">Цель пропущена и исключена из активной очереди. '
+            "Проверка при пропуске не создаётся; цель можно вернуть в очередь.</div>"
+        )
     if clip["latest_state"] == "not_found":
         warnings.append(
             f'<div class="warning">Последнее выравнивание не нашло эту цель: '
@@ -702,12 +1149,57 @@ def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
 </div>
 """
 
+    editor_html = ""
+    if queue_context["eligible"] and proposal and proposal["status"] == "found":
+        if edited_segments is not None:
+            editable_segments = edited_segments
+        elif restore_proposal:
+            editable_segments = proposal["segments"]
+        elif review and review.get("segments"):
+            editable_segments = review["segments"]
+        else:
+            editable_segments = proposal["segments"]
+        if edited_trim_flags is not None:
+            editable_start_trimmed, editable_end_trimmed = edited_trim_flags
+        elif restore_proposal:
+            editable_start_trimmed = bool(proposal.get("start_trimmed"))
+            editable_end_trimmed = bool(proposal.get("end_trimmed"))
+        elif review is not None:
+            editable_start_trimmed = bool(review.get("start_trimmed"))
+            editable_end_trimmed = bool(review.get("end_trimmed"))
+        else:
+            editable_start_trimmed = bool(proposal.get("start_trimmed"))
+            editable_end_trimmed = bool(proposal.get("end_trimmed"))
+        editor_html = _render_boundary_editor(
+            detail,
+            editable_segments,
+            start_trimmed=editable_start_trimmed,
+            end_trimmed=editable_end_trimmed,
+            has_error=bool(error),
+            view_target_kind=view_target_kind,
+            can_skip=review is None,
+        )
+
+    unskip_html = ""
+    if queue_context.get("skipped"):
+        unskip_html = f"""
+<div class="panel">
+  <h2>Пропущенная цель</h2>
+  <p class="muted">Цель исключена из активной очереди и не получила ручную проверку.</p>
+  <form method="post" action="/targets/{quote(clip['clip_id'])}/unskip">
+    {view_kind_form_input}
+    <button type="submit">Вернуть в очередь</button>
+  </form>
+</div>
+"""
+
     if review:
         review_segment_details = review["segment_details"]
         review_action = ""
         if detail["proposal_changed"] and detail["queue"]["eligible"]:
             review_action = f"""
 <form class="inline-form" method="post" action="/targets/{quote(clip['clip_id'])}/review">
+  {view_kind_form_input}
   <button type="submit" class="secondary">Принять текущее предложение как проверенное</button>
 </form>
 """
@@ -718,7 +1210,9 @@ def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
   basis <span class="mono">{_esc(review['basis_proposal_id'])}</span></p>
   {_render_segment_table(review_segment_details)}
   <p class="muted">role_id={_esc(review['role_id'] or '—')} · actor_id={_esc(review['actor_id'] or '—')} ·
-  scene_id={_esc(review['scene_id'] or '—')}</p>
+  scene_id={_esc(review['scene_id'] or '—')} ·
+  start_trimmed={str(bool(review.get('start_trimmed'))).lower()} ·
+  end_trimmed={str(bool(review.get('end_trimmed'))).lower()}</p>
   {review_action}
 </div>
 """
@@ -733,18 +1227,15 @@ def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
 </div>
 """
     else:
-        review_action = ""
-        if detail["queue"]["eligible"]:
-            review_action = f"""
-<form method="post" action="/targets/{quote(clip['clip_id'])}/review">
-  <button type="submit">Отметить проверенным (оставить текущие границы)</button>
-</form>
-"""
+        review_note = (
+            "Цель пропущена. Верните её в очередь, чтобы изменить границы и сохранить проверку."
+            if queue_context.get("skipped")
+            else "Запись ещё не проверена. Исправьте границы и метаданные в блоке выше и нажмите «Сохранить» или «Сохранить и далее»."
+        )
         review_html = f"""
 <div class="panel">
   <h2>Проверка</h2>
-  <p class="muted">Запись ещё не проверена. В этапе 1 можно сохранить текущее предложение как основу проверки; воспроизведение и правка границ появятся в этапе 2.</p>
-  {review_action}
+  <p class="muted">{_esc(review_note)}</p>
 </div>
 """
         basis_html = ""
@@ -774,6 +1265,7 @@ def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
 <p><a href="/queue">← К очереди</a></p>
 <h1><span class="mono">{_esc(clip['target_id'])}</span></h1>
 <div>{''.join(badges)}</div>
+{nav_html}
 {''.join(warnings)}
 <div class="panel">
   <div class="meta-grid">
@@ -783,7 +1275,8 @@ def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
     <div><dt>Раздел</dt><dd>{_esc(section['section_ordinal'])} · {_esc(section['section_id'])} · {_esc(section['title'] or section['section_kind'] or '')}</dd></div>
     <div><dt>Запись</dt><dd>{_esc(clip['recording_id'])} · {_esc(clip['recording_title'])}</dd></div>
     <div><dt>Версия текста</dt><dd class="mono">{_esc(clip['text_revision'])} {'' if clip['text_is_current'] else '(архивная)'}</dd></div>
-    <div><dt>Позиция в очереди</dt><dd>{_esc(detail['queue']['position'] if detail['queue']['position'] is not None else '—')}</dd></div>
+    <div><dt>Позиция в очереди</dt><dd>{_esc(queue_context['position'] if queue_context['position'] is not None else '—')} / {_esc(queue_context['total'])}</dd></div>
+    <div><dt>Проверено / осталось</dt><dd>{_esc(queue_context['reviewed'])} / {_esc(queue_context['unreviewed'])}</dd></div>
     <div><dt>Последний запуск</dt><dd class="mono">{_esc(clip['last_alignment_run_id'])}</dd></div>
   </div>
 </div>
@@ -795,11 +1288,13 @@ def _render_target(detail: dict[str, Any], notice: str | None = None) -> bytes:
 Структурный абзац: <span class="mono">{_esc(detail['paragraph']['paragraph_id'])}</span>.</p>
 {next_html}
 {proposal_body}
+{editor_html}
+{unskip_html}
 {review_html}
 {basis_html}
 {history_html}
 """
-    return _page(clip["target_id"], body, notice=notice)
+    return _page(clip["target_id"], body, notice=notice, error=error)
 
 
 @dataclass
@@ -835,6 +1330,21 @@ class AnnotationApplication:
         )
 
     @staticmethod
+    def _target_path(
+        clip_id: str,
+        *,
+        target_kind: str | None = None,
+        notice: str | None = None,
+    ) -> str:
+        params: dict[str, str] = {}
+        if target_kind:
+            params["target_kind"] = target_kind
+        if notice:
+            params["notice"] = notice
+        suffix = f"?{urlencode(params)}" if params else ""
+        return f"/targets/{quote(clip_id)}{suffix}"
+
+    @staticmethod
     def _parse_form(body: bytes) -> dict[str, str]:
         try:
             decoded = body.decode("utf-8")
@@ -854,6 +1364,182 @@ class AnnotationApplication:
         if not isinstance(data, dict):
             raise AnnotationError("JSON body must be an object")
         return data
+
+    @staticmethod
+    def _encode_playback_segments(segments: list[dict[str, Any]]) -> str:
+        payload = json.dumps(
+            segments,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_playback_segments(token: str | None) -> list[dict[str, Any]] | None:
+        if not token:
+            return None
+        if len(token) > 65536:
+            raise AnnotationError("playback segment token is too large")
+        try:
+            padded = token + "=" * (-len(token) % 4)
+            raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError, binascii.Error, json.JSONDecodeError) as exc:
+            raise AnnotationError("invalid playback segment token") from exc
+        if not isinstance(data, list):
+            raise AnnotationError("playback segment token must decode to a list")
+        return data
+
+    @staticmethod
+    def _segments_from_form(form: dict[str, str]) -> list[dict[str, Any]] | None:
+        if "segment_count" not in form:
+            return None
+        raw_count = form.get("segment_count", "")
+        try:
+            count = int(raw_count)
+        except (TypeError, ValueError) as exc:
+            raise AnnotationError("segment_count must be an integer") from exc
+        if count < 0 or count > 100:
+            raise AnnotationError("segment_count is out of range")
+
+        def parse_value(raw: str | None) -> Any:
+            if raw is None:
+                return None
+            try:
+                return float(raw)
+            except ValueError:
+                return raw
+
+        segments: list[dict[str, Any]] = []
+        for index in range(count):
+            segments.append(
+                {
+                    "source_audio_id": form.get(
+                        f"segment_{index}_source_audio_id", ""
+                    ),
+                    "start_sec": parse_value(
+                        form.get(f"segment_{index}_start_sec")
+                    ),
+                    "end_sec": parse_value(form.get(f"segment_{index}_end_sec")),
+                }
+            )
+        return segments
+
+    def _playback_plan_payload(
+        self,
+        clip_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        mode = payload.get("mode") or "clip"
+        if not isinstance(mode, str):
+            raise AnnotationError("playback mode must be a string")
+        context_sec = payload.get("context_sec", DEFAULT_CONTEXT_SECONDS)
+        if context_sec is None or context_sec == "":
+            context_sec = DEFAULT_CONTEXT_SECONDS
+        segments = payload.get("segments")
+        plan = self.library.build_playback_plan(
+            clip_id,
+            segments=segments,
+            mode=mode,
+            context_sec=context_sec,
+        )
+        params: dict[str, str] = {"mode": plan["mode"]}
+        if plan["mode"] == "context":
+            params["context_sec"] = f"{float(plan['context_sec']):.6f}"
+        params["segments"] = self._encode_playback_segments(plan["source_segments"])
+        plan["audio_url"] = (
+            f"/api/targets/{quote(clip_id)}/playback.wav?{urlencode(params)}"
+        )
+        return plan
+
+    def _playback_wav_response(
+        self,
+        clip_id: str,
+        query: dict[str, str],
+    ) -> WebResponse:
+        mode = query.get("mode") or "clip"
+        context_raw = query.get("context_sec")
+        if context_raw is None or context_raw == "":
+            context_sec: Any = DEFAULT_CONTEXT_SECONDS
+        else:
+            try:
+                context_sec = float(context_raw)
+            except ValueError as exc:
+                raise AnnotationError("context_sec must be a number") from exc
+        segments = self._decode_playback_segments(query.get("segments"))
+        plan = self.library.build_playback_plan(
+            clip_id,
+            segments=segments,
+            mode=mode,
+            context_sec=context_sec,
+        )
+        wav_bytes = render_playback_wav(plan)
+        return WebResponse(
+            status=200,
+            body=wav_bytes,
+            content_type="audio/wav",
+            headers={
+                "Content-Disposition": f'inline; filename="{clip_id}.wav"',
+                "Accept-Ranges": "bytes",
+            },
+        )
+
+    @staticmethod
+    def _apply_audio_range(
+        response: WebResponse,
+        range_header: str | None,
+    ) -> WebResponse:
+        if not response.content_type.startswith("audio/"):
+            return response
+        if "Accept-Ranges" not in response.headers:
+            response.headers["Accept-Ranges"] = "bytes"
+        if not range_header or response.status != 200:
+            return response
+
+        total = len(response.body)
+        header = range_header.strip()
+
+        def unsatisfied() -> WebResponse:
+            return WebResponse(
+                status=int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE),
+                body=b"",
+                content_type="text/plain; charset=utf-8",
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes */{total}",
+                },
+            )
+
+        if total <= 0 or not header.lower().startswith("bytes=") or "," in header:
+            return unsatisfied()
+        spec = header[6:].strip()
+        try:
+            start_raw, end_raw = spec.split("-", 1)
+            if start_raw == "":
+                suffix = int(end_raw)
+                if suffix <= 0:
+                    return unsatisfied()
+                start = max(0, total - suffix)
+                end = total - 1
+            else:
+                start = int(start_raw)
+                end = int(end_raw) if end_raw else total - 1
+                if start < 0 or start >= total or end < start:
+                    return unsatisfied()
+                end = min(end, total - 1)
+        except ValueError:
+            return unsatisfied()
+
+        headers = dict(response.headers)
+        headers["Accept-Ranges"] = "bytes"
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        return WebResponse(
+            status=int(HTTPStatus.PARTIAL_CONTENT),
+            body=response.body[start : end + 1],
+            content_type=response.content_type,
+            headers=headers,
+        )
 
     def _import_from_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         volume_number_raw = payload.get("volume_number", 1)
@@ -901,7 +1587,35 @@ class AnnotationApplication:
     def _dispatch_get(self, path: str, query: dict[str, str]) -> WebResponse:
         if path == "/api/health":
             return self._json({"status": "ok", "schema_version": 1})
-        if path in ("/", "/library"):
+        if path == "/":
+            return self._redirect("/review")
+        if path == "/review":
+            target_kind = _target_kind_filter(query.get("target_kind"))
+            resume = self.library.review_resume(
+                volume_id=query.get("volume_id") or None,
+                recording_id=query.get("recording_id") or None,
+                target_kind=target_kind,
+            )
+            if resume["clip_id"]:
+                location = f"/targets/{quote(resume['clip_id'])}"
+                redirect_params: dict[str, str] = {}
+                if target_kind:
+                    redirect_params["target_kind"] = target_kind
+                if resume["all_reviewed"]:
+                    redirect_params["notice"] = (
+                        "Все активные цели проверены. Открыта первая "
+                        "сохранённая цель."
+                    )
+                if redirect_params:
+                    location += "?" + urlencode(redirect_params)
+                return self._redirect(location)
+            body = (
+                "<h1>Разметка</h1>"
+                '<div class="panel muted">В активной очереди пока нет целей. '
+                'Импортируйте выравнивание на экране <a href="/import">Импорт</a>.</div>'
+            )
+            return self._html(_page("Разметка", body))
+        if path == "/library":
             return self._html(_render_library(self.library, notice=query.get("notice")))
         if path == "/import":
             return self._html(_render_import_form())
@@ -920,6 +1634,7 @@ class AnnotationApplication:
                     scope=scope,
                     volume_id=query.get("volume_id") or None,
                     recording_id=query.get("recording_id") or None,
+                    target_kind=query.get("target_kind") or None,
                     limit=limit,
                     offset=offset,
                 )
@@ -965,11 +1680,29 @@ class AnnotationApplication:
             return self._html(
                 _page("Поиск цели", body), status=200 if matches_html else 404
             )
+        if path.startswith("/api/targets/") and path.endswith("/playback.wav"):
+            clip_id = path.removeprefix("/api/targets/").removesuffix("/playback.wav")
+            return self._playback_wav_response(clip_id, query)
         if path.startswith("/api/targets/"):
             return self._json(self.library.get_clip(path.removeprefix("/api/targets/")))
         if path.startswith("/targets/"):
-            detail = self.library.get_clip(path.removeprefix("/targets/"))
-            return self._html(_render_target(detail, notice=query.get("notice")))
+            view_target_kind = _target_kind_filter(query.get("target_kind"))
+            detail = self.library.get_clip(
+                path.removeprefix("/targets/"),
+                target_kind=view_target_kind,
+            )
+            restore_proposal = query.get("restore") == "proposal"
+            notice = query.get("notice")
+            if restore_proposal and not notice:
+                notice = "В редакторе восстановлены границы текущего предложения."
+            return self._html(
+                _render_target(
+                    detail,
+                    notice=notice,
+                    restore_proposal=restore_proposal,
+                    view_target_kind=view_target_kind,
+                )
+            )
         raise AnnotationNotFoundError(f"route not found: {path}")
 
     def _dispatch_post(
@@ -995,6 +1728,16 @@ class AnnotationApplication:
         if path == "/api/import":
             payload = self._parse_json(body)
             return self._json(self._import_from_payload(payload))
+        if path.startswith("/api/targets/") and path.endswith("/playback-plan"):
+            clip_id = path.removeprefix("/api/targets/").removesuffix("/playback-plan")
+            payload = self._parse_json(body)
+            return self._json(self._playback_plan_payload(clip_id, payload))
+        if path.startswith("/api/targets/") and path.endswith("/skip"):
+            clip_id = path.removeprefix("/api/targets/").removesuffix("/skip")
+            return self._json(self.library.skip_clip(clip_id))
+        if path.startswith("/api/targets/") and path.endswith("/unskip"):
+            clip_id = path.removeprefix("/api/targets/").removesuffix("/unskip")
+            return self._json(self.library.unskip_clip(clip_id))
         if path.startswith("/api/reviews/"):
             clip_id = path.removeprefix("/api/reviews/")
             payload = self._parse_json(body)
@@ -1002,6 +1745,8 @@ class AnnotationApplication:
                 self.library.save_review(
                     clip_id,
                     segments=payload.get("segments"),
+                    start_trimmed=payload.get("start_trimmed"),
+                    end_trimmed=payload.get("end_trimmed"),
                     role_id=payload.get("role_id"),
                     actor_id=payload.get("actor_id"),
                     role_evidence=payload.get("role_evidence"),
@@ -1013,11 +1758,93 @@ class AnnotationApplication:
                     file=payload.get("file"),
                 )
             )
+        if path.startswith("/targets/") and path.endswith("/skip"):
+            clip_id = path.removeprefix("/targets/").removesuffix("/skip")
+            form = self._parse_form(body)
+            view_target_kind = _target_kind_filter(form.get("view_target_kind"))
+            next_clip_id = None
+            if form.get("after", "next") != "stay":
+                next_clip_id = self.library.next_unreviewed_clip_id(
+                    clip_id, target_kind=view_target_kind
+                )
+            self.library.skip_clip(clip_id)
+            if next_clip_id and next_clip_id != clip_id:
+                return self._redirect(
+                    self._target_path(next_clip_id, target_kind=view_target_kind)
+                )
+            queue_params = {"scope": "active", "notice": "Цель пропущена."}
+            if view_target_kind:
+                queue_params["target_kind"] = view_target_kind
+            return self._redirect(f"/queue?{urlencode(queue_params)}")
+        if path.startswith("/targets/") and path.endswith("/unskip"):
+            clip_id = path.removeprefix("/targets/").removesuffix("/unskip")
+            form = self._parse_form(body)
+            view_target_kind = _target_kind_filter(form.get("view_target_kind"))
+            self.library.unskip_clip(clip_id)
+            return self._redirect(
+                self._target_path(
+                    clip_id,
+                    target_kind=view_target_kind,
+                    notice="Цель возвращена в очередь.",
+                )
+            )
         if path.startswith("/targets/") and path.endswith("/review"):
             clip_id = path.removeprefix("/targets/").removesuffix("/review")
-            self.library.save_review(clip_id)
+            form = self._parse_form(body)
+            segments: list[dict[str, Any]] | None = None
+            start_trimmed: bool | None = None
+            end_trimmed: bool | None = None
+            view_target_kind = _target_kind_filter(form.get("view_target_kind"))
+            try:
+                segments = self._segments_from_form(form)
+                start_trimmed = _form_bool(form, "start_trimmed")
+                end_trimmed = _form_bool(form, "end_trimmed")
+                self.library.save_review(
+                    clip_id,
+                    segments=segments,
+                    start_trimmed=start_trimmed,
+                    end_trimmed=end_trimmed,
+                )
+            except AnnotationError as exc:
+                if isinstance(exc, AnnotationNotFoundError):
+                    raise
+                detail = self.library.get_clip(clip_id)
+                edited_trim_flags = (
+                    (bool(start_trimmed), bool(end_trimmed))
+                    if start_trimmed is not None and end_trimmed is not None
+                    else None
+                )
+                return self._html(
+                    _render_target(
+                        detail,
+                        error=str(exc),
+                        edited_segments=segments,
+                        edited_trim_flags=edited_trim_flags,
+                        view_target_kind=view_target_kind,
+                    ),
+                    status=400,
+                )
+            if form.get("after") == "next":
+                next_clip_id = self.library.next_unreviewed_clip_id(
+                    clip_id, target_kind=view_target_kind
+                )
+                if next_clip_id and next_clip_id != clip_id:
+                    return self._redirect(
+                        self._target_path(next_clip_id, target_kind=view_target_kind)
+                    )
+                queue_params = {
+                    "scope": "active",
+                    "notice": "Все доступные цели проверены.",
+                }
+                if view_target_kind:
+                    queue_params["target_kind"] = view_target_kind
+                return self._redirect(f"/queue?{urlencode(queue_params)}")
             return self._redirect(
-                f"/targets/{quote(clip_id)}?{urlencode({'notice': 'Проверка сохранена.'})}"
+                self._target_path(
+                    clip_id,
+                    target_kind=view_target_kind,
+                    notice="Проверка сохранена.",
+                )
             )
         raise AnnotationNotFoundError(f"route not found: {path}")
 
@@ -1038,7 +1865,10 @@ class AnnotationApplication:
         is_api = path.startswith("/api/")
         try:
             if method == "GET":
-                return self._dispatch_get(path, query)
+                response = self._dispatch_get(path, query)
+                return self._apply_audio_range(
+                    response, normalized_headers.get("range")
+                )
             if method == "POST":
                 if len(body) > 2 * 1024 * 1024:
                     raise AnnotationError("request body is too large")

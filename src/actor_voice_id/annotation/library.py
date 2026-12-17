@@ -36,6 +36,7 @@ from .models import (
     utc_now,
     validate_identifier,
 )
+from .playback import DEFAULT_CONTEXT_SECONDS, MAX_CONTEXT_SECONDS
 from .schema import SCHEMA_VERSION, connect, initialize
 
 try:  # pragma: no cover - platform-dependent file locking
@@ -1849,6 +1850,9 @@ class AnnotationLibrary:
                 rv.basis_proposal_id,
                 rv.basis_proposal_hash,
                 rv.segments_json AS review_segments_json,
+                rv.start_trimmed AS review_start_trimmed,
+                rv.end_trimmed AS review_end_trimmed,
+                sk.skipped_at AS skipped_at,
                 rv.updated_at AS review_updated_at
             FROM clips c
             JOIN volumes v ON v.volume_id = c.volume_id
@@ -1870,6 +1874,7 @@ class AnnotationLibrary:
              AND s.section_id = t.section_id
             JOIN proposals pr ON pr.proposal_id = c.current_proposal_id
             LEFT JOIN reviews rv ON rv.clip_id = c.clip_id
+            LEFT JOIN skipped_clips sk ON sk.clip_id = c.clip_id
         """
 
     @staticmethod
@@ -1916,6 +1921,194 @@ class AnnotationLibrary:
             and bool(json.loads(row["proposal_segments_json"]))
         )
 
+    @staticmethod
+    def _effective_trim_flags(row: dict[str, Any]) -> tuple[bool, bool]:
+        reviewed = row.get("review_revision") is not None
+        start = row.get("review_start_trimmed") if reviewed else None
+        end = row.get("review_end_trimmed") if reviewed else None
+        if start is None:
+            start = row.get("proposal_start_trimmed", 0)
+        if end is None:
+            end = row.get("proposal_end_trimmed", 0)
+        return bool(start), bool(end)
+
+    @staticmethod
+    def _part_duration(part: dict[str, Any]) -> float | None:
+        value = part.get("duration_seconds")
+        if value is None:
+            value = part.get("container_duration_seconds")
+        if value is None:
+            return None
+        duration = float(value)
+        return duration if duration > 0.0 else None
+
+    def _recording_parts(
+        self,
+        connection: sqlite3.Connection,
+        recording_id: str,
+    ) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            """
+            SELECT
+                rp.position,
+                rp.source_audio_id,
+                rp.reference_path,
+                a.local_path,
+                a.file_name,
+                a.content_sha256,
+                a.duration_seconds,
+                a.container_duration_seconds,
+                a.availability
+            FROM recording_parts rp
+            JOIN audio_sources a ON a.source_audio_id = rp.source_audio_id
+            WHERE rp.recording_id = ?
+            ORDER BY rp.position
+            """,
+            (recording_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _normalize_review_segments(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        recording_id: str,
+        segments: Sequence[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Validate segment bounds and playback order against recording parts."""
+        if isinstance(segments, (str, bytes)) or not isinstance(segments, Sequence):
+            raise AnnotationError("segments must be a list")
+        parts = self._recording_parts(connection, recording_id)
+        by_source = {part["source_audio_id"]: part for part in parts}
+        normalized: list[dict[str, Any]] = []
+        previous_position: int | None = None
+        previous_source_id: str | None = None
+        previous_end: float | None = None
+
+        for index, raw_segment in enumerate(segments, start=1):
+            if not isinstance(raw_segment, dict):
+                raise AnnotationError(f"segment {index} must be an object")
+            source_audio_id = raw_segment.get("source_audio_id")
+            if not isinstance(source_audio_id, str) or not source_audio_id:
+                raise AnnotationError(f"segment {index} is missing source_audio_id")
+            part = by_source.get(source_audio_id)
+            if part is None:
+                raise AnnotationError(
+                    f"segment {index} source_audio_id {source_audio_id} is not part of "
+                    f"recording {recording_id}"
+                )
+            start = require_finite_number(
+                raw_segment.get("start_sec"), f"segment {index} start_sec"
+            )
+            end = require_finite_number(
+                raw_segment.get("end_sec"), f"segment {index} end_sec"
+            )
+            if start < 0.0 or end <= start:
+                raise AnnotationError(
+                    f"segment {index} requires 0 <= start_sec < end_sec"
+                )
+            duration = self._part_duration(part)
+            if duration is not None and end > duration + 1e-6:
+                raise AnnotationError(
+                    f"segment {index} end_sec exceeds source duration {duration}"
+                )
+
+            position = int(part["position"])
+            if previous_position is not None:
+                if position < previous_position:
+                    raise AnnotationError(
+                        "segments must follow recording part order"
+                    )
+                if (
+                    position == previous_position
+                    and previous_source_id == source_audio_id
+                    and previous_end is not None
+                    and start < previous_end - 1e-9
+                ):
+                    raise AnnotationError(
+                        "segments within the same source must be ordered and non-overlapping"
+                    )
+
+            normalized.append(
+                {
+                    "source_audio_id": source_audio_id,
+                    "start_sec": start,
+                    "end_sec": end,
+                }
+            )
+            previous_position = position
+            previous_source_id = source_audio_id
+            previous_end = end
+
+        if not normalized:
+            raise AnnotationError("a review requires at least one audio segment")
+        return normalized, by_source
+
+    def _queue_context(
+        self,
+        all_rows: list[dict[str, Any]],
+        clip_id: str,
+        *,
+        target_kind: str | None = None,
+    ) -> dict[str, Any]:
+        matching_row = next(
+            (row for row in all_rows if row["clip_id"] == clip_id),
+            None,
+        )
+        alignment_active = bool(
+            matching_row is not None
+            and matching_row["text_is_current"]
+            and self._is_active(matching_row)
+        )
+        skipped = bool(matching_row and matching_row.get("skipped_at"))
+        active_rows = [
+            row
+            for row in all_rows
+            if row["text_is_current"]
+            and self._is_active(row)
+            and not row.get("skipped_at")
+            and (target_kind is None or row["target_kind"] == target_kind)
+        ]
+        active_index = next(
+            (
+                index
+                for index, row in enumerate(active_rows)
+                if row["clip_id"] == clip_id
+            ),
+            None,
+        )
+        reviewed_total = sum(
+            1 for row in active_rows if row["review_revision"] is not None
+        )
+        first_unreviewed = next(
+            (
+                row["clip_id"]
+                for row in active_rows
+                if row["review_revision"] is None
+            ),
+            None,
+        )
+        return {
+            "eligible": active_index is not None,
+            "alignment_active": alignment_active,
+            "skipped": skipped,
+            "position": active_index + 1 if active_index is not None else None,
+            "total": len(active_rows),
+            "reviewed": reviewed_total,
+            "unreviewed": len(active_rows) - reviewed_total,
+            "previous_clip_id": (
+                active_rows[active_index - 1]["clip_id"]
+                if active_index is not None and active_index > 0
+                else None
+            ),
+            "next_clip_id": (
+                active_rows[active_index + 1]["clip_id"]
+                if active_index is not None and active_index + 1 < len(active_rows)
+                else None
+            ),
+            "first_unreviewed_clip_id": first_unreviewed,
+        }
+
     def _row_to_queue_item(
         self,
         row: dict[str, Any],
@@ -1932,7 +2125,10 @@ class AnnotationLibrary:
         proposal_changed = bool(
             reviewed and row["basis_proposal_id"] != row["current_proposal_id"]
         )
-        active = self._is_active(row)
+        alignment_active = bool(row["text_is_current"] and self._is_active(row))
+        skipped = bool(row.get("skipped_at"))
+        queue_eligible = alignment_active and not skipped
+        start_trimmed, end_trimmed = self._effective_trim_flags(row)
         target_text = self._highlight_target(row)
         snippet = target_text if len(target_text) <= 140 else target_text[:137] + "..."
         return {
@@ -1966,15 +2162,18 @@ class AnnotationLibrary:
             "segments": segments,
             "audio_files": raw_audio_files,
             "segment_count": len(segments),
-            "start_trimmed": bool(row["proposal_start_trimmed"]),
-            "end_trimmed": bool(row["proposal_end_trimmed"]),
+            "start_trimmed": start_trimmed,
+            "end_trimmed": end_trimmed,
             "cross_file": len(segments) > 1,
             "reviewed": reviewed,
             "review_status": row["review_status"] or "unreviewed",
             "review_revision": row["review_revision"],
             "proposal_changed": proposal_changed,
             "queue_position": queue_position,
-            "queue_eligible": active,
+            "alignment_active": alignment_active,
+            "skipped": skipped,
+            "skipped_at": row.get("skipped_at"),
+            "queue_eligible": queue_eligible,
         }
 
     def list_queue(
@@ -1983,11 +2182,14 @@ class AnnotationLibrary:
         scope: str = "active",
         volume_id: str | None = None,
         recording_id: str | None = None,
+        target_kind: str | None = None,
         limit: int | None = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        if scope not in {"active", "retained", "changed", "reviewed", "all"}:
+        if scope not in {"active", "skipped", "retained", "changed", "reviewed", "all"}:
             raise AnnotationError(f"unknown queue scope: {scope}")
+        if target_kind is not None and target_kind not in ("paragraph", "direct_speech"):
+            raise AnnotationError("target_kind must be paragraph or direct_speech")
         if limit is not None and (limit < 1 or limit > 1000):
             raise AnnotationError("limit must be between 1 and 1000")
         if offset < 0:
@@ -2002,28 +2204,43 @@ class AnnotationLibrary:
         position_by_clip: dict[str, int] = {}
         active_counter = 0
         for row in all_rows:
-            if row["text_is_current"] and self._is_active(row):
+            if (
+                row["text_is_current"]
+                and self._is_active(row)
+                and not row.get("skipped_at")
+            ):
                 active_counter += 1
                 position_by_clip[row["clip_id"]] = active_counter
 
         items = []
         active_total_after_filters = 0
         active_reviewed_after_filters = 0
+        skipped_total_after_filters = 0
         for row in all_rows:
             if volume_id is not None and row["volume_id"] != volume_id:
                 continue
             if recording_id is not None and row["recording_id"] != recording_id:
                 continue
-            active = row["text_is_current"] and self._is_active(row)
+            if target_kind is not None and row["target_kind"] != target_kind:
+                continue
+            alignment_active = bool(
+                row["text_is_current"] and self._is_active(row)
+            )
+            skipped = bool(row.get("skipped_at"))
+            active = alignment_active and not skipped
             reviewed = row["review_revision"] is not None
             item = self._row_to_queue_item(row, position_by_clip.get(row["clip_id"]))
+            if skipped:
+                skipped_total_after_filters += 1
             if active:
                 active_total_after_filters += 1
                 if reviewed:
                     active_reviewed_after_filters += 1
             if scope == "active" and not active:
                 continue
-            if scope == "retained" and active:
+            if scope == "skipped" and not skipped:
+                continue
+            if scope == "retained" and alignment_active:
                 continue
             if scope == "changed" and not item["proposal_changed"]:
                 continue
@@ -2044,6 +2261,7 @@ class AnnotationLibrary:
             "active_total": active_total_after_filters,
             "reviewed_total": active_reviewed_after_filters,
             "unreviewed_total": active_total_after_filters - active_reviewed_after_filters,
+            "skipped_total": skipped_total_after_filters,
             "items": page_items,
         }
 
@@ -2130,7 +2348,14 @@ class AnnotationLibrary:
                 changed.append(field)
         return changed or ["proposal"]
 
-    def get_clip(self, clip_id: str) -> dict[str, Any]:
+    def get_clip(
+        self,
+        clip_id: str,
+        *,
+        target_kind: str | None = None,
+    ) -> dict[str, Any]:
+        if target_kind is not None and target_kind not in ("paragraph", "direct_speech"):
+            raise AnnotationError("target_kind must be paragraph or direct_speech")
         with self._connection() as connection:
             row = connection.execute(
                 self._clip_join_sql() + " WHERE c.clip_id = ?", (clip_id,)
@@ -2140,15 +2365,9 @@ class AnnotationLibrary:
             clip_row = dict(row)
 
             all_clip_rows = self._fetch_clip_rows(connection)
-            queue_position = None
-            active_counter = 0
-            for candidate in all_clip_rows:
-                if not candidate["text_is_current"] or not self._is_active(candidate):
-                    continue
-                active_counter += 1
-                if candidate["clip_id"] == clip_id:
-                    queue_position = active_counter
-                    break
+            queue_context = self._queue_context(
+                all_clip_rows, clip_id, target_kind=target_kind
+            )
 
             current_proposal = self._proposal_view(connection, self._get_proposal_row(
                 connection, clip_row["current_proposal_id"]
@@ -2213,6 +2432,17 @@ class AnnotationLibrary:
                 )
                 if proposal_changed:
                     changed_fields = self._changed_fields(basis_proposal, current_proposal)
+                review_start_trimmed = review_data.get("start_trimmed")
+                review_end_trimmed = review_data.get("end_trimmed")
+                fallback_proposal = basis_proposal or current_proposal
+                if review_start_trimmed is None:
+                    review_start_trimmed = bool(
+                        fallback_proposal and fallback_proposal.get("start_trimmed")
+                    )
+                if review_end_trimmed is None:
+                    review_end_trimmed = bool(
+                        fallback_proposal and fallback_proposal.get("end_trimmed")
+                    )
                 review = {
                     "clip_id": clip_id,
                     "review_revision": review_data["review_revision"],
@@ -2225,6 +2455,8 @@ class AnnotationLibrary:
                         review_segments,
                         basis_proposal["raw_segments"] if basis_proposal else None,
                     ),
+                    "start_trimmed": bool(review_start_trimmed),
+                    "end_trimmed": bool(review_end_trimmed),
                     "role_id": review_data["role_id"],
                     "actor_id": review_data["actor_id"],
                     "role_evidence": review_data["role_evidence"],
@@ -2245,14 +2477,7 @@ class AnnotationLibrary:
                 self._proposal_view(connection, dict(item)) for item in history_rows
             ]
 
-            active = (
-                bool(clip_row["text_is_current"])
-                and clip_row["latest_state"] == "found"
-                and clip_row["proposal_status"] == "found"
-                and bool(
-                    current_proposal and current_proposal["segments"]
-                )
-            )
+            active = bool(queue_context["eligible"])
             return {
                 "clip": {
                     "clip_id": clip_row["clip_id"],
@@ -2303,11 +2528,312 @@ class AnnotationLibrary:
                 "proposal_changed": proposal_changed,
                 "changed_fields": changed_fields,
                 "proposal_history": history,
-                "queue": {
-                    "eligible": active,
-                    "position": queue_position,
-                },
+                "queue": queue_context,
             }
+
+    def review_resume(
+        self,
+        *,
+        volume_id: str | None = None,
+        recording_id: str | None = None,
+        target_kind: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the first unreviewed active item, falling back to the first active item."""
+        queue = self.list_queue(
+            scope="active",
+            volume_id=volume_id,
+            recording_id=recording_id,
+            target_kind=target_kind,
+            limit=None,
+        )
+        items = queue["items"]
+        first_unreviewed = next(
+            (item for item in items if not item["reviewed"]), None
+        )
+        chosen = first_unreviewed or (items[0] if items else None)
+        return {
+            "clip_id": chosen["clip_id"] if chosen is not None else None,
+            "first_unreviewed_clip_id": (
+                first_unreviewed["clip_id"] if first_unreviewed is not None else None
+            ),
+            "all_reviewed": bool(items and first_unreviewed is None),
+            "active_total": queue["active_total"],
+            "reviewed_total": queue["reviewed_total"],
+            "unreviewed_total": queue["unreviewed_total"],
+        }
+
+    def next_unreviewed_clip_id(
+        self,
+        after_clip_id: str,
+        *,
+        volume_id: str | None = None,
+        recording_id: str | None = None,
+        target_kind: str | None = None,
+    ) -> str | None:
+        """Return the next active unreviewed clip after a clip, wrapping once."""
+        queue = self.list_queue(
+            scope="active",
+            volume_id=volume_id,
+            recording_id=recording_id,
+            target_kind=target_kind,
+            limit=None,
+        )
+        items = queue["items"]
+        current_index = next(
+            (
+                index
+                for index, item in enumerate(items)
+                if item["clip_id"] == after_clip_id
+            ),
+            None,
+        )
+        if current_index is None:
+            ordered = items
+        else:
+            ordered = items[current_index + 1 :] + items[: current_index + 1]
+        return next(
+            (item["clip_id"] for item in ordered if not item["reviewed"]),
+            None,
+        )
+
+    def skip_clip(self, clip_id: str) -> dict[str, Any]:
+        detail = self.get_clip(clip_id)
+        if not detail["queue"].get("alignment_active"):
+            raise AnnotationError("only active alignment targets can be skipped")
+        skipped_at = utc_now()
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO skipped_clips(clip_id, skipped_at)
+                VALUES (?, ?)
+                ON CONFLICT(clip_id) DO UPDATE SET skipped_at = excluded.skipped_at
+                """,
+                (clip_id, skipped_at),
+            )
+        return {"clip_id": clip_id, "skipped": True, "skipped_at": skipped_at}
+
+    def unskip_clip(self, clip_id: str) -> dict[str, Any]:
+        with self._connection() as connection:
+            clip_row = connection.execute(
+                "SELECT 1 FROM clips WHERE clip_id = ?", (clip_id,)
+            ).fetchone()
+            if clip_row is None:
+                raise AnnotationNotFoundError(f"clip not found: {clip_id}")
+            connection.execute(
+                "DELETE FROM skipped_clips WHERE clip_id = ?", (clip_id,)
+            )
+        return {"clip_id": clip_id, "skipped": False}
+
+    def build_playback_plan(
+        self,
+        clip_id: str,
+        *,
+        segments: Sequence[dict[str, Any]] | None = None,
+        mode: str = "clip",
+        context_sec: float = DEFAULT_CONTEXT_SECONDS,
+    ) -> dict[str, Any]:
+        """Validate edited boundaries and build an ordered clip/context preview plan."""
+        if mode not in ("clip", "context"):
+            raise AnnotationError("playback mode must be 'clip' or 'context'")
+        context = require_finite_number(context_sec, "context_sec")
+        if context < 0.0 or context > MAX_CONTEXT_SECONDS:
+            raise AnnotationError(
+                f"context_sec must satisfy 0 <= context_sec <= {MAX_CONTEXT_SECONDS:g}"
+            )
+
+        detail = self.get_clip(clip_id)
+        recording_id = detail["clip"]["recording_id"]
+        chosen_segments = segments
+        if chosen_segments is None:
+            review = detail.get("review")
+            proposal = detail.get("current_proposal")
+            if isinstance(review, dict) and review.get("segments"):
+                chosen_segments = review["segments"]
+            elif isinstance(proposal, dict) and proposal.get("segments"):
+                chosen_segments = proposal["segments"]
+        if not chosen_segments:
+            raise AnnotationError("clip has no audio intervals to play")
+
+        with self._connection() as connection:
+            normalized, by_source = self._normalize_review_segments(
+                connection,
+                recording_id=recording_id,
+                segments=chosen_segments,
+            )
+
+        parts_by_position = {
+            int(part["position"]): part for part in by_source.values()
+        }
+
+        def audio_available(part: dict[str, Any]) -> bool:
+            local_path = part.get("local_path")
+            return (
+                part.get("availability") == "available"
+                and isinstance(local_path, str)
+                and bool(local_path)
+                and Path(local_path).is_file()
+            )
+
+        def make_item(
+            part: dict[str, Any],
+            start: float,
+            end: float,
+            role: str,
+        ) -> dict[str, Any]:
+            duration = self._part_duration(part)
+            local_path = part.get("local_path")
+            file_name = part.get("file_name") or (
+                Path(str(local_path)).name if local_path else None
+            )
+            return {
+                "source_audio_id": part["source_audio_id"],
+                "file_name": file_name,
+                "local_path": local_path,
+                "availability": part.get("availability"),
+                "duration_seconds": duration,
+                "start_sec": float(start),
+                "end_sec": float(end),
+                "role": role,
+            }
+
+        clip_items: list[dict[str, Any]] = []
+        clamped_segments: list[dict[str, Any]] = []
+        for index, segment in enumerate(normalized, start=1):
+            part = by_source[segment["source_audio_id"]]
+            if not audio_available(part):
+                raise AnnotationError(
+                    f"audio source is unavailable for playback segment {index}: "
+                    f"{part.get('file_name') or part['source_audio_id']}"
+                )
+            duration = self._part_duration(part)
+            if duration is None:
+                raise AnnotationError(
+                    f"source duration is unavailable for playback segment {index}"
+                )
+            start = max(0.0, min(float(segment["start_sec"]), duration))
+            end = max(start, min(float(segment["end_sec"]), duration))
+            if end <= start:
+                raise AnnotationError(
+                    f"playback segment {index} has no audio inside the source duration"
+                )
+            clip_items.append(make_item(part, start, end, "clip"))
+            clamped_segments.append(
+                {
+                    "source_audio_id": segment["source_audio_id"],
+                    "start_sec": start,
+                    "end_sec": end,
+                }
+            )
+
+        before: list[dict[str, Any]] = []
+        after: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        applied_context = context if mode == "context" else 0.0
+        if applied_context > 0.0:
+            first_segment = clamped_segments[0]
+            first_part = by_source[first_segment["source_audio_id"]]
+            first_duration = self._part_duration(first_part)
+            if first_duration is None:
+                raise AnnotationError("source duration is unavailable for context playback")
+            remaining = applied_context
+            first_start = float(first_segment["start_sec"])
+            same_source_take = min(max(0.0, first_start), remaining)
+            if same_source_take > 0.0:
+                before_reversed = [
+                    make_item(
+                        first_part,
+                        first_start - same_source_take,
+                        first_start,
+                        "context_before",
+                    )
+                ]
+                remaining -= same_source_take
+            else:
+                before_reversed = []
+
+            cursor = int(first_part["position"]) - 1
+            while remaining > 1e-9 and cursor in parts_by_position:
+                previous_part = parts_by_position[cursor]
+                if not audio_available(previous_part):
+                    warnings.append(
+                        "Context before stopped before unavailable part "
+                        f"{previous_part.get('file_name') or previous_part['source_audio_id']}."
+                    )
+                    break
+                previous_duration = self._part_duration(previous_part)
+                if previous_duration is None:
+                    warnings.append(
+                        "Context before stopped before part without a known duration."
+                    )
+                    break
+                take = min(previous_duration, remaining)
+                before_reversed.append(
+                    make_item(
+                        previous_part,
+                        previous_duration - take,
+                        previous_duration,
+                        "context_before",
+                    )
+                )
+                remaining -= take
+                cursor -= 1
+            before = list(reversed(before_reversed))
+
+            last_segment = clamped_segments[-1]
+            last_part = by_source[last_segment["source_audio_id"]]
+            last_duration = self._part_duration(last_part)
+            if last_duration is None:
+                raise AnnotationError("source duration is unavailable for context playback")
+            remaining = applied_context
+            last_end = float(last_segment["end_sec"])
+            same_source_take = min(max(0.0, last_duration - last_end), remaining)
+            if same_source_take > 0.0:
+                after.append(
+                    make_item(
+                        last_part,
+                        last_end,
+                        last_end + same_source_take,
+                        "context_after",
+                    )
+                )
+                remaining -= same_source_take
+
+            cursor = int(last_part["position"]) + 1
+            while remaining > 1e-9 and cursor in parts_by_position:
+                next_part = parts_by_position[cursor]
+                if not audio_available(next_part):
+                    warnings.append(
+                        "Context after stopped before unavailable part "
+                        f"{next_part.get('file_name') or next_part['source_audio_id']}."
+                    )
+                    break
+                next_duration = self._part_duration(next_part)
+                if next_duration is None:
+                    warnings.append(
+                        "Context after stopped before part without a known duration."
+                    )
+                    break
+                take = min(next_duration, remaining)
+                after.append(
+                    make_item(next_part, 0.0, take, "context_after")
+                )
+                remaining -= take
+                cursor += 1
+
+        playback_segments = [*before, *clip_items, *after]
+        duration_sec = sum(
+            float(item["end_sec"]) - float(item["start_sec"])
+            for item in playback_segments
+        )
+        return {
+            "clip_id": clip_id,
+            "mode": mode,
+            "context_sec": applied_context,
+            "source_segments": normalized,
+            "segments": playback_segments,
+            "duration_sec": round(duration_sec, 6),
+            "warnings": warnings,
+        }
 
     def resolve_target(
         self,
@@ -2415,6 +2941,8 @@ class AnnotationLibrary:
             review = {
                 "basis_proposal_id": row["basis_proposal_id"],
                 "segments": self._segment_list(row["segments_json"]),
+                "start_trimmed": bool(row.get("start_trimmed")),
+                "end_trimmed": bool(row.get("end_trimmed")),
                 "role_id": row["role_id"],
                 "actor_id": row["actor_id"],
                 "role_evidence": row["role_evidence"],
@@ -2472,6 +3000,8 @@ class AnnotationLibrary:
         clip_id: str,
         *,
         segments: Sequence[dict[str, Any]] | None = None,
+        start_trimmed: bool | None = None,
+        end_trimmed: bool | None = None,
         role_id: str | None = None,
         actor_id: str | None = None,
         role_evidence: str | None = None,
@@ -2486,6 +3016,8 @@ class AnnotationLibrary:
             return self._save_review_locked(
                 clip_id,
                 segments=segments,
+                start_trimmed=start_trimmed,
+                end_trimmed=end_trimmed,
                 role_id=role_id,
                 actor_id=actor_id,
                 role_evidence=role_evidence,
@@ -2502,6 +3034,8 @@ class AnnotationLibrary:
         clip_id: str,
         *,
         segments: Sequence[dict[str, Any]] | None = None,
+        start_trimmed: bool | None = None,
+        end_trimmed: bool | None = None,
         role_id: str | None = None,
         actor_id: str | None = None,
         role_evidence: str | None = None,
@@ -2519,53 +3053,19 @@ class AnnotationLibrary:
         if current_proposal["status"] != "found" or not current_proposal["segments"]:
             raise AnnotationError("current proposal has no audio intervals to review")
 
-        if segments is None:
-            normalized_segments = [
-                {
-                    "source_audio_id": segment["source_audio_id"],
-                    "start_sec": float(segment["start_sec"]),
-                    "end_sec": float(segment["end_sec"]),
-                }
-                for segment in current_proposal["segments"]
-            ]
-        else:
-            normalized_segments = []
-            for index, segment in enumerate(segments, start=1):
-                if not isinstance(segment, dict):
-                    raise AnnotationError(f"segment {index} must be an object")
-                source_audio_id = segment.get("source_audio_id")
-                if not isinstance(source_audio_id, str) or not source_audio_id:
-                    raise AnnotationError(f"segment {index} is missing source_audio_id")
-                start = require_finite_number(segment.get("start_sec"), f"segment {index} start_sec")
-                end = require_finite_number(segment.get("end_sec"), f"segment {index} end_sec")
-                if start < 0.0 or end <= start:
-                    raise AnnotationError(
-                        f"segment {index} requires 0 <= start_sec < end_sec"
-                    )
-                with self._connection() as connection:
-                    source = connection.execute(
-                        "SELECT duration_seconds, availability FROM audio_sources "
-                        "WHERE source_audio_id = ?",
-                        (source_audio_id,),
-                    ).fetchone()
-                if source is None:
-                    raise AnnotationError(
-                        f"segment {index} references unknown source_audio_id {source_audio_id}"
-                    )
-                duration = source["duration_seconds"]
-                if duration is not None and end > float(duration) + 0.001:
-                    raise AnnotationError(
-                        f"segment {index} end_sec exceeds source duration {duration}"
-                    )
-                normalized_segments.append(
-                    {
-                        "source_audio_id": source_audio_id,
-                        "start_sec": start,
-                        "end_sec": end,
-                    }
-                )
-        if not normalized_segments:
-            raise AnnotationError("a review requires at least one audio segment")
+        requested_segments = (
+            current_proposal["segments"] if segments is None else segments
+        )
+        requested_start_trimmed = (
+            None
+            if start_trimmed is None
+            else _bool_flag(start_trimmed, False, "start_trimmed")
+        )
+        requested_end_trimmed = (
+            None
+            if end_trimmed is None
+            else _bool_flag(end_trimmed, False, "end_trimmed")
+        )
 
         flags = [str(flag).strip() for flag in quality_flags or [] if str(flag).strip()]
         now = utc_now()
@@ -2578,7 +3078,8 @@ class AnnotationLibrary:
                 "SELECT * FROM reviews WHERE clip_id = ?", (clip_id,)
             ).fetchone()
             clip_row = connection.execute(
-                "SELECT volume_id, current_proposal_id FROM clips WHERE clip_id = ?",
+                "SELECT volume_id, recording_id, current_proposal_id "
+                "FROM clips WHERE clip_id = ?",
                 (clip_id,),
             ).fetchone()
             if clip_row is None:
@@ -2587,15 +3088,30 @@ class AnnotationLibrary:
                 raise AnnotationError(
                     "clip proposal changed while saving the review; retry the operation"
                 )
+            normalized_segments, _ = self._normalize_review_segments(
+                connection,
+                recording_id=clip_row["recording_id"],
+                segments=requested_segments,
+            )
             if existing is None:
+                effective_start_trimmed = (
+                    bool(current_proposal["start_trimmed"])
+                    if requested_start_trimmed is None
+                    else requested_start_trimmed
+                )
+                effective_end_trimmed = (
+                    bool(current_proposal["end_trimmed"])
+                    if requested_end_trimmed is None
+                    else requested_end_trimmed
+                )
                 connection.execute(
                     """
                     INSERT INTO reviews(
                         clip_id, review_revision, review_status, basis_proposal_id,
-                        basis_proposal_hash, segments_json, role_id, actor_id,
-                        role_evidence, cast_credit_id, scene_id, quality_flags_json,
-                        notes, file, created_at, updated_at
-                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        basis_proposal_hash, segments_json, start_trimmed, end_trimmed,
+                        role_id, actor_id, role_evidence, cast_credit_id, scene_id,
+                        quality_flags_json, notes, file, created_at, updated_at
+                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         clip_id,
@@ -2603,6 +3119,8 @@ class AnnotationLibrary:
                         current_proposal["proposal_id"],
                         current_proposal["proposal_hash"],
                         canonical_json(normalized_segments),
+                        1 if effective_start_trimmed else 0,
+                        1 if effective_end_trimmed else 0,
                         role_id or "",
                         actor_id or "",
                         role_evidence or "",
@@ -2617,6 +3135,27 @@ class AnnotationLibrary:
                 )
             else:
                 existing_data = dict(existing)
+                fallback_proposal = detail.get("basis_proposal") or current_proposal
+                existing_start_trimmed = existing_data.get("start_trimmed")
+                if existing_start_trimmed is None:
+                    existing_start_trimmed = bool(
+                        fallback_proposal.get("start_trimmed")
+                    )
+                existing_end_trimmed = existing_data.get("end_trimmed")
+                if existing_end_trimmed is None:
+                    existing_end_trimmed = bool(
+                        fallback_proposal.get("end_trimmed")
+                    )
+                effective_start_trimmed = (
+                    bool(existing_start_trimmed)
+                    if requested_start_trimmed is None
+                    else requested_start_trimmed
+                )
+                effective_end_trimmed = (
+                    bool(existing_end_trimmed)
+                    if requested_end_trimmed is None
+                    else requested_end_trimmed
+                )
                 connection.execute(
                     """
                     UPDATE reviews SET
@@ -2625,6 +3164,8 @@ class AnnotationLibrary:
                         basis_proposal_id = ?,
                         basis_proposal_hash = ?,
                         segments_json = ?,
+                        start_trimmed = ?,
+                        end_trimmed = ?,
                         role_id = ?,
                         actor_id = ?,
                         role_evidence = ?,
@@ -2641,6 +3182,8 @@ class AnnotationLibrary:
                         current_proposal["proposal_id"],
                         current_proposal["proposal_hash"],
                         canonical_json(normalized_segments),
+                        1 if effective_start_trimmed else 0,
+                        1 if effective_end_trimmed else 0,
                         role_id if role_id is not None else existing_data["role_id"],
                         actor_id if actor_id is not None else existing_data["actor_id"],
                         role_evidence
@@ -2659,6 +3202,9 @@ class AnnotationLibrary:
                         clip_id,
                     ),
                 )
+            connection.execute(
+                "DELETE FROM skipped_clips WHERE clip_id = ?", (clip_id,)
+            )
             manifest_batches = self._build_review_manifest_batches(
                 connection, volume_id=clip_row["volume_id"]
             )
@@ -2727,7 +3273,9 @@ class AnnotationLibrary:
                 """
             ).fetchall()
 
-        active_rows = [row for row in current_rows if self._is_active(row)]
+        alignment_active_rows = [row for row in current_rows if self._is_active(row)]
+        skipped_rows = [row for row in alignment_active_rows if row.get("skipped_at")]
+        active_rows = [row for row in alignment_active_rows if not row.get("skipped_at")]
         not_found_reasons: Counter[str] = Counter()
         not_found_count = 0
         absent_count = 0
@@ -2834,6 +3382,7 @@ class AnnotationLibrary:
             "counts": {
                 "current_targets": len(current_rows),
                 "queue_items": len(active_rows),
+                "skipped": len(skipped_rows),
                 "found": sum(1 for row in current_rows if row["latest_state"] == "found"),
                 "found_without_segments": found_without_segments,
                 "not_found": not_found_count,
@@ -2845,7 +3394,7 @@ class AnnotationLibrary:
                 "trimmed": sum(
                     1
                     for row in active_rows
-                    if row["proposal_start_trimmed"] or row["proposal_end_trimmed"]
+                    if any(self._effective_trim_flags(row))
                 ),
                 "cross_file": sum(
                     1

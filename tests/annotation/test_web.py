@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -236,6 +238,451 @@ class AnnotationWebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(summary["counts"]["active_reviewed"], 1)  # type: ignore[index]
         self.assertEqual(summary["counts"]["active_unreviewed"], 2)  # type: ignore[index]
+
+    def test_review_navigation_preview_and_resume_after_restart(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        queue_items = self.library.list_queue(scope="active", limit=None)["items"]
+        first_id, second_id, third_id = [item["clip_id"] for item in queue_items]
+
+        status, headers, _ = self._request("GET", "/")
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["Location"], "/review")
+        status, headers, _ = self._request("GET", "/review")
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["Location"], f"/targets/{first_id}")
+
+        status, _, first_html = self._request("GET", f"/targets/{first_id}")
+        self.assertEqual(status, 200)
+        first_text = first_html.decode("utf-8")
+        self.assertIn("Прослушать клип", first_text)
+        self.assertIn("Прослушать с контекстом", first_text)
+        self.assertIn("Восстановить границы предложения", first_text)
+        self.assertIn('id="review-player"', first_text)
+        self.assertIn('name="segment_0_start_sec"', first_text)
+        self.assertIn('name="segment_0_end_sec"', first_text)
+        self.assertIn("Позиция 1 из 3", first_text)
+        self.assertIn("проверено 0 · осталось 3", first_text)
+        self.assertIn("Текущее предложение", first_text)
+
+        first_detail = self.library.get_clip(first_id)
+        first_segment = first_detail["current_proposal"]["segment_details"][0]
+        first_source = first_segment["source_audio_id"]
+        first_duration = first_segment["duration_seconds"]
+        first_form = {
+            "segment_count": "1",
+            "segment_0_source_audio_id": first_source,
+            "segment_0_start_sec": "0",
+            "segment_0_end_sec": str(first_duration),
+            "after": "next",
+        }
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{first_id}/review",
+            body=urlencode(first_form).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["Location"], f"/targets/{second_id}")
+
+        restarted_library = AnnotationLibrary(self.tmp / "workspace", self.tmp / "manifests")
+        restarted_app = AnnotationApplication(restarted_library)
+        resumed_response = restarted_app.handle_request("GET", "/review")
+        self.assertEqual(resumed_response.status, 303)
+        self.assertEqual(resumed_response.headers["Location"], f"/targets/{second_id}")
+
+        saved_response = restarted_app.handle_request("GET", f"/targets/{first_id}")
+        self.assertEqual(saved_response.status, 200)
+        saved_text = saved_response.body.decode("utf-8")
+        self.assertIn('name="segment_0_start_sec"', saved_text)
+        self.assertIn('value="0.000"', saved_text)
+        self.assertIn(f'value="{first_duration:.3f}"', saved_text)
+        self.assertIn("revision 1", saved_text)
+        restored_response = restarted_app.handle_request(
+            "GET", f"/targets/{first_id}?restore=proposal"
+        )
+        self.assertEqual(restored_response.status, 200)
+        restored_text = restored_response.body.decode("utf-8")
+        self.assertIn('value="0.500"', restored_text)
+        self.assertIn('value="2.000"', restored_text)
+        self.assertIn("восстановлены границы текущего предложения", restored_text)
+
+        second_detail = restarted_library.get_clip(second_id)
+        second_segments = second_detail["current_proposal"]["segment_details"]
+        first_source = second_segments[0]["source_audio_id"]
+        second_source = second_segments[1]["source_audio_id"]
+        edited_segments = [
+            {"source_audio_id": first_source, "start_sec": 2.5, "end_sec": 4.5},
+            {"source_audio_id": second_source, "start_sec": 0.1, "end_sec": 1.3},
+        ]
+        cross_form = {
+            "segment_count": "2",
+            "segment_0_source_audio_id": first_source,
+            "segment_0_start_sec": "2.5",
+            "segment_0_end_sec": "4.5",
+            "segment_1_source_audio_id": second_source,
+            "segment_1_start_sec": "0.1",
+            "segment_1_end_sec": "1.3",
+            "after": "next",
+        }
+        cross_response = restarted_app.handle_request(
+            "POST",
+            f"/targets/{second_id}/review",
+            body=urlencode(cross_form).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(cross_response.status, 303)
+        self.assertEqual(cross_response.headers["Location"], f"/targets/{third_id}")
+        saved_cross = restarted_library.get_clip(second_id)["review"]["segments"]
+        self.assertEqual(saved_cross, edited_segments)
+
+        plan_response = restarted_app.handle_request(
+            "POST",
+            f"/api/targets/{second_id}/playback-plan",
+            body=json.dumps(
+                {
+                    "mode": "context",
+                    "context_sec": 1.0,
+                    "segments": edited_segments,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(plan_response.status, 200)
+        plan = json.loads(plan_response.body.decode("utf-8"))
+        self.assertEqual(
+            [item["role"] for item in plan["segments"]],
+            ["context_before", "clip", "clip", "context_after"],
+        )
+        self.assertAlmostEqual(plan["duration_sec"], 5.2, places=6)
+        self.assertIn("segments=", plan["audio_url"])
+
+        wav_response = restarted_app.handle_request("GET", plan["audio_url"])
+        self.assertEqual(wav_response.status, 200)
+        self.assertEqual(wav_response.content_type, "audio/wav")
+        self.assertTrue(wav_response.body.startswith(b"RIFF"))
+        with wave.open(io.BytesIO(wav_response.body), "rb") as wav_file:
+            self.assertEqual(wav_file.getnchannels(), 1)
+            self.assertEqual(wav_file.getsampwidth(), 2)
+            self.assertEqual(wav_file.getframerate(), 16000)
+            self.assertAlmostEqual(
+                wav_file.getnframes() / wav_file.getframerate(),
+                plan["duration_sec"],
+                delta=0.002,
+            )
+            self.assertTrue(any(wav_file.readframes(wav_file.getnframes())))
+
+        third_detail = restarted_library.get_clip(third_id)
+        third_segment = third_detail["current_proposal"]["segment_details"][0]
+        third_form = {
+            "segment_count": "1",
+            "segment_0_source_audio_id": third_segment["source_audio_id"],
+            "segment_0_start_sec": str(third_segment["start_sec"]),
+            "segment_0_end_sec": str(third_segment["end_sec"]),
+            "after": "next",
+        }
+        final_save = restarted_app.handle_request(
+            "POST",
+            f"/targets/{third_id}/review",
+            body=urlencode(third_form).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(final_save.status, 303)
+        self.assertTrue(final_save.headers["Location"].startswith("/queue?"))
+
+        final_app = AnnotationApplication(
+            AnnotationLibrary(self.tmp / "workspace", self.tmp / "manifests")
+        )
+        all_reviewed_response = final_app.handle_request("GET", "/review")
+        self.assertEqual(all_reviewed_response.status, 303)
+        self.assertTrue(
+            all_reviewed_response.headers["Location"].startswith(
+                f"/targets/{first_id}?notice="
+            )
+        )
+
+    def test_invalid_review_boundaries_do_not_save_or_advance(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        queue_items = self.library.list_queue(scope="active", limit=None)["items"]
+        first_id, second_id = queue_items[0]["clip_id"], queue_items[1]["clip_id"]
+        first_detail = self.library.get_clip(first_id)
+        first_source = first_detail["current_proposal"]["segments"][0]["source_audio_id"]
+
+        invalid_form = {
+            "segment_count": "1",
+            "segment_0_source_audio_id": first_source,
+            "segment_0_start_sec": "5",
+            "segment_0_end_sec": "2",
+            "after": "next",
+        }
+        response = self.app.handle_request(
+            "POST",
+            f"/targets/{first_id}/review",
+            body=urlencode(invalid_form).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(response.status, 400)
+        self.assertIn(
+            "segment 1 requires 0 &lt;= start_sec &lt; end_sec",
+            response.body.decode("utf-8"),
+        )
+        self.assertIsNone(self.library.get_clip(first_id)["review"])
+        resume = self.app.handle_request("GET", "/review")
+        self.assertEqual(resume.status, 303)
+        self.assertEqual(resume.headers["Location"], f"/targets/{first_id}")
+
+        for bad_value in ("nan", "inf"):
+            with self.subTest(bad_value=bad_value):
+                form = {
+                    "segment_count": "1",
+                    "segment_0_source_audio_id": first_source,
+                    "segment_0_start_sec": bad_value,
+                    "segment_0_end_sec": "1",
+                }
+                bad_response = self.app.handle_request(
+                    "POST",
+                    f"/targets/{first_id}/review",
+                    body=urlencode(form).encode("utf-8"),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                self.assertEqual(bad_response.status, 400)
+                self.assertIn("finite", bad_response.body.decode("utf-8"))
+        self.assertIsNone(self.library.get_clip(first_id)["review"])
+
+        second_detail = self.library.get_clip(second_id)
+        second_segments = second_detail["current_proposal"]["segments"]
+        reordered = [second_segments[1], second_segments[0]]
+        status, error = self._json_request(
+            "POST",
+            f"/api/targets/{second_id}/playback-plan",
+            {"mode": "clip", "segments": reordered},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("recording part order", error["error"])  # type: ignore[index]
+
+        status, error = self._json_request(
+            "POST",
+            f"/api/targets/{first_id}/playback-plan",
+            {
+                "mode": "clip",
+                "segments": [
+                    {
+                        "source_audio_id": first_source,
+                        "start_sec": 5.0,
+                        "end_sec": 3.0,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("0 <= start_sec < end_sec", error["error"])  # type: ignore[index]
+
+    def test_skip_unskip_trim_metadata_and_queue_filters(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        queue_items = self.library.list_queue(scope="active", limit=None)["items"]
+        first_id, second_id, third_id = [item["clip_id"] for item in queue_items]
+
+        status, _, direct_html = self._request(
+            "GET", "/queue?target_kind=direct_speech"
+        )
+        self.assertEqual(status, 200)
+        direct_text = direct_html.decode("utf-8")
+        self.assertIn("Только прямая речь", direct_text)
+        self.assertIn("sec-0001-p0002-s001", direct_text)
+        self.assertIn("sec-0001-p0002-s002", direct_text)
+        self.assertNotIn("sec-0001-p0001", direct_text)
+
+        status, _, paragraph_html = self._request(
+            "GET", "/queue?scope=all&target_kind=paragraph"
+        )
+        self.assertEqual(status, 200)
+        paragraph_text = paragraph_html.decode("utf-8")
+        self.assertIn("sec-0001-p0001", paragraph_text)
+        self.assertNotIn("sec-0001-p0002-s001", paragraph_text)
+
+        status, direct_api = self._json_request(
+            "GET", "/api/queue?target_kind=direct_speech&limit=50"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(direct_api["total"], 2)  # type: ignore[index]
+        self.assertTrue(
+            all(item["target_kind"] == "direct_speech" for item in direct_api["items"])  # type: ignore[index]
+        )
+
+        status, headers, _ = self._request(
+            "GET", "/review?target_kind=direct_speech"
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            headers["Location"],
+            f"/targets/{second_id}?target_kind=direct_speech",
+        )
+
+        status, _, second_html = self._request(
+            "GET", f"/targets/{second_id}?target_kind=direct_speech"
+        )
+        self.assertEqual(status, 200)
+        second_text = second_html.decode("utf-8")
+        self.assertIn("Позиция 1 из 2", second_text)
+        self.assertIn('name="start_trimmed"', second_text)
+        self.assertIn('name="end_trimmed"', second_text)
+        self.assertIn('<audio id="review-player" controls', second_text)
+        self.assertNotIn('id="player-position"', second_text)
+        self.assertNotIn('id="play-from-position"', second_text)
+        self.assertIn("annotation-review-scroll", second_text)
+        self.assertIn('data-preserve-scroll="1"', second_text)
+
+        second_detail = self.library.get_clip(second_id)
+        second_segments = second_detail["current_proposal"]["segments"]
+        review_fields = [
+            ("segment_count", "2"),
+            ("segment_0_source_audio_id", second_segments[0]["source_audio_id"]),
+            ("segment_0_start_sec", str(second_segments[0]["start_sec"])),
+            ("segment_0_end_sec", str(second_segments[0]["end_sec"])),
+            ("segment_1_source_audio_id", second_segments[1]["source_audio_id"]),
+            ("segment_1_start_sec", str(second_segments[1]["start_sec"])),
+            ("segment_1_end_sec", str(second_segments[1]["end_sec"])),
+            ("start_trimmed", "0"),
+            ("start_trimmed", "1"),
+            ("end_trimmed", "0"),
+            ("view_target_kind", "direct_speech"),
+            ("after", "next"),
+        ]
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{second_id}/review",
+            body=urlencode(review_fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(
+            headers["Location"],
+            f"/targets/{third_id}?target_kind=direct_speech",
+        )
+        saved_review = self.library.get_clip(second_id)["review"]
+        self.assertTrue(saved_review["start_trimmed"])
+        self.assertFalse(saved_review["end_trimmed"])
+        status, _, saved_target_html = self._request(
+            "GET", f"/targets/{second_id}?target_kind=direct_speech"
+        )
+        self.assertEqual(status, 200)
+        saved_target_text = saved_target_html.decode("utf-8")
+        self.assertIn(
+            '<input type="checkbox" name="start_trimmed" value="1" checked>',
+            saved_target_text,
+        )
+        self.assertNotIn(
+            '<input type="checkbox" name="end_trimmed" value="1" checked>',
+            saved_target_text,
+        )
+        manifest_path = self.tmp / "manifests" / "reviews" / "vol-1.jsonl"
+        manifest_rows = [
+            json.loads(line)
+            for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertTrue(manifest_rows[0]["start_trimmed"])
+        self.assertFalse(manifest_rows[0]["end_trimmed"])
+
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{third_id}/skip",
+            body=urlencode({"after": "next", "view_target_kind": "direct_speech"}).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertTrue(headers["Location"].startswith("/queue?"))
+        self.assertIn("target_kind=direct_speech", headers["Location"])
+
+        status, skipped = self._json_request(
+            "POST", f"/api/targets/{first_id}/skip", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(skipped["skipped"])  # type: ignore[index]
+        self.assertIsNone(self.library.get_clip(first_id)["review"])
+        self.assertEqual(self.library.summary()["counts"]["skipped"], 2)
+
+        status, _, skipped_html = self._request("GET", "/queue?scope=skipped")
+        self.assertEqual(status, 200)
+        skipped_text = skipped_html.decode("utf-8")
+        self.assertIn("sec-0001-p0001", skipped_text)
+        self.assertIn("sec-0001-p0002-s002", skipped_text)
+        self.assertIn("skipped", skipped_text)
+
+        status, _, first_skipped_html = self._request("GET", f"/targets/{first_id}")
+        self.assertEqual(status, 200)
+        first_skipped_text = first_skipped_html.decode("utf-8")
+        self.assertIn("Вернуть в очередь", first_skipped_text)
+        self.assertNotIn('id="boundary-form"', first_skipped_text)
+
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{first_id}/unskip",
+            body=b"",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertTrue(headers["Location"].startswith(f"/targets/{first_id}?notice="))
+        self.assertFalse(self.library.get_clip(first_id)["queue"]["skipped"])
+        self.assertTrue(self.library.get_clip(first_id)["queue"]["eligible"])
+
+        status, api_review = self._json_request(
+            "POST",
+            f"/api/reviews/{first_id}",
+            {"start_trimmed": True, "end_trimmed": False},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(api_review["review"]["start_trimmed"])  # type: ignore[index]
+        self.assertFalse(api_review["review"]["end_trimmed"])  # type: ignore[index]
+
+    def test_audio_range_requests_for_seeking(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        clip_id = self.library.list_queue(scope="active", limit=1)["items"][0][
+            "clip_id"
+        ]
+        wav_path = f"/api/targets/{clip_id}/playback.wav?mode=clip"
+        full_response = self.app.handle_request("GET", wav_path)
+        self.assertEqual(full_response.status, 200)
+        self.assertEqual(full_response.content_type, "audio/wav")
+        self.assertEqual(full_response.headers["Accept-Ranges"], "bytes")
+        full_body = full_response.body
+        self.assertTrue(full_body.startswith(b"RIFF"))
+
+        status, headers, body = self._request(
+            "GET", wav_path, headers={"Range": "bytes=0-99"}
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(headers["Content-Range"], f"bytes 0-99/{len(full_body)}")
+        self.assertEqual(body, full_body[:100])
+
+        status, headers, body = self._request(
+            "GET", wav_path, headers={"Range": "bytes=100-"}
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(
+            headers["Content-Range"],
+            f"bytes 100-{len(full_body) - 1}/{len(full_body)}",
+        )
+        self.assertEqual(body, full_body[100:])
+
+        status, headers, body = self._request(
+            "GET", wav_path, headers={"Range": "bytes=-16"}
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(
+            headers["Content-Range"],
+            f"bytes {len(full_body) - 16}-{len(full_body) - 1}/{len(full_body)}",
+        )
+        self.assertEqual(body, full_body[-16:])
+
+        status, headers, body = self._request(
+            "GET", wav_path, headers={"Range": "bytes=999999-"}
+        )
+        self.assertEqual(status, 416)
+        self.assertEqual(headers["Content-Range"], f"bytes */{len(full_body)}")
+        self.assertEqual(body, b"")
 
     def test_form_import_and_changed_alignment_are_visible(self) -> None:
         form = urlencode(

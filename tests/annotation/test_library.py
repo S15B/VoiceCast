@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
 import tempfile
 import threading
 import unittest
@@ -352,6 +353,358 @@ class AnnotationLibraryTests(unittest.TestCase):
         self.assertEqual(saved["review"]["segments"][0]["start_sec"], 2.5)
         self.assertEqual(saved["review"]["segments"][0]["end_sec"], 4.25)
         self.assertEqual(saved["review"]["notes"], "manual interval")
+
+    def test_review_session_navigation_and_resume_survive_reopen(self) -> None:
+        self._import()
+        first = self.library.review_resume()
+        self.assertFalse(first["all_reviewed"])
+        self.assertEqual(first["unreviewed_total"], 3)
+        first_id = first["clip_id"]
+        self.assertIsNotNone(first_id)
+
+        first_detail = self.library.get_clip(first_id)
+        queue = first_detail["queue"]
+        self.assertEqual(queue["position"], 1)
+        self.assertEqual(queue["total"], 3)
+        self.assertEqual(queue["reviewed"], 0)
+        self.assertEqual(queue["unreviewed"], 3)
+        self.assertIsNone(queue["previous_clip_id"])
+        second_id = queue["next_clip_id"]
+        self.assertIsNotNone(second_id)
+        self.assertEqual(queue["first_unreviewed_clip_id"], first_id)
+
+        segment = first_detail["current_proposal"]["segments"][0]
+        duration = first_detail["current_proposal"]["segment_details"][0]["duration_seconds"]
+        self.library.save_review(
+            first_id,
+            segments=[
+                {
+                    "source_audio_id": segment["source_audio_id"],
+                    "start_sec": 0.0,
+                    "end_sec": duration,
+                }
+            ],
+        )
+
+        reopened = AnnotationLibrary(self.workspace, self.manifests)
+        resumed = reopened.review_resume()
+        self.assertEqual(resumed["clip_id"], second_id)
+        self.assertFalse(resumed["all_reviewed"])
+        self.assertEqual(resumed["reviewed_total"], 1)
+        self.assertEqual(resumed["unreviewed_total"], 2)
+        self.assertEqual(reopened.next_unreviewed_clip_id(first_id), second_id)
+
+        saved_detail = reopened.get_clip(first_id)
+        self.assertEqual(saved_detail["review"]["segments"][0]["start_sec"], 0.0)
+        self.assertEqual(saved_detail["review"]["segments"][0]["end_sec"], duration)
+        self.assertTrue(saved_detail["queue"]["eligible"])
+        self.assertEqual(saved_detail["queue"]["position"], 1)
+        self.assertEqual(saved_detail["queue"]["next_clip_id"], second_id)
+
+        second_detail = reopened.get_clip(second_id)
+        self.assertEqual(second_detail["queue"]["previous_clip_id"], first_id)
+        third_id = second_detail["queue"]["next_clip_id"]
+        self.assertIsNotNone(third_id)
+        reopened.save_review(second_id)
+        reopened.save_review(third_id)
+
+        all_reviewed = reopened.review_resume()
+        self.assertTrue(all_reviewed["all_reviewed"])
+        self.assertEqual(all_reviewed["clip_id"], first_id)
+        self.assertEqual(all_reviewed["reviewed_total"], 3)
+        self.assertEqual(all_reviewed["unreviewed_total"], 0)
+        self.assertIsNone(reopened.next_unreviewed_clip_id(third_id))
+
+    def test_review_segment_order_and_audio_part_edges_are_validated(self) -> None:
+        self._import()
+        clip_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        detail = self.library.get_clip(clip_id)
+        first_detail, second_detail = detail["current_proposal"]["segment_details"]
+        first_source = first_detail["source_audio_id"]
+        second_source = second_detail["source_audio_id"]
+        first_duration = first_detail["duration_seconds"]
+        second_duration = second_detail["duration_seconds"]
+
+        saved = self.library.save_review(
+            clip_id,
+            segments=[
+                {
+                    "source_audio_id": first_source,
+                    "start_sec": 0.0,
+                    "end_sec": first_duration,
+                },
+                {
+                    "source_audio_id": second_source,
+                    "start_sec": 0.0,
+                    "end_sec": second_duration,
+                },
+            ],
+        )
+        self.assertEqual(saved["review"]["segments"][0]["start_sec"], 0.0)
+        self.assertEqual(saved["review"]["segments"][0]["end_sec"], first_duration)
+        self.assertEqual(saved["review"]["segments"][1]["end_sec"], second_duration)
+
+        with self.assertRaisesRegex(AnnotationError, "recording part order"):
+            self.library.save_review(
+                clip_id,
+                segments=[
+                    {
+                        "source_audio_id": second_source,
+                        "start_sec": 0.0,
+                        "end_sec": 1.0,
+                    },
+                    {
+                        "source_audio_id": first_source,
+                        "start_sec": 0.0,
+                        "end_sec": 1.0,
+                    },
+                ],
+            )
+        with self.assertRaisesRegex(AnnotationError, "non-overlapping"):
+            self.library.save_review(
+                clip_id,
+                segments=[
+                    {
+                        "source_audio_id": first_source,
+                        "start_sec": 0.0,
+                        "end_sec": 2.0,
+                    },
+                    {
+                        "source_audio_id": first_source,
+                        "start_sec": 1.5,
+                        "end_sec": 3.0,
+                    },
+                ],
+            )
+        for bad_start, bad_end in (
+            (-0.1, 1.0),
+            (1.0, 1.0),
+            (0.0, first_duration + 0.01),
+            (math.nan, 1.0),
+            (0.0, math.inf),
+        ):
+            with self.subTest(start=bad_start, end=bad_end):
+                with self.assertRaises(AnnotationError):
+                    self.library.save_review(
+                        clip_id,
+                        segments=[
+                            {
+                                "source_audio_id": first_source,
+                                "start_sec": bad_start,
+                                "end_sec": bad_end,
+                            }
+                        ],
+                    )
+
+    def test_playback_plan_clamps_context_and_crosses_part_boundary(self) -> None:
+        self._import()
+        clip_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        detail = self.library.get_clip(clip_id)
+        first_detail, second_detail = detail["current_proposal"]["segment_details"]
+        first_source = first_detail["source_audio_id"]
+        second_source = second_detail["source_audio_id"]
+        first_duration = first_detail["duration_seconds"]
+        second_duration = second_detail["duration_seconds"]
+
+        clip_plan = self.library.build_playback_plan(clip_id, mode="clip")
+        self.assertEqual([item["role"] for item in clip_plan["segments"]], ["clip", "clip"])
+        self.assertAlmostEqual(clip_plan["duration_sec"], 3.2, places=6)
+
+        edge_plan = self.library.build_playback_plan(
+            clip_id,
+            segments=[
+                {
+                    "source_audio_id": first_source,
+                    "start_sec": first_duration - 1.0,
+                    "end_sec": first_duration,
+                }
+            ],
+            mode="context",
+            context_sec=2.0,
+        )
+        self.assertEqual(
+            [item["role"] for item in edge_plan["segments"]],
+            ["context_before", "clip", "context_after"],
+        )
+        before, clip, after = edge_plan["segments"]
+        self.assertEqual(before["source_audio_id"], first_source)
+        self.assertGreaterEqual(before["start_sec"], 0.0)
+        self.assertAlmostEqual(before["end_sec"], first_duration - 1.0, places=6)
+        self.assertEqual(clip["source_audio_id"], first_source)
+        self.assertAlmostEqual(clip["end_sec"], first_duration, places=6)
+        self.assertEqual(after["source_audio_id"], second_source)
+        self.assertEqual(after["start_sec"], 0.0)
+        self.assertAlmostEqual(after["end_sec"], 2.0, places=6)
+        self.assertLessEqual(after["end_sec"], second_duration)
+
+        start_plan = self.library.build_playback_plan(
+            clip_id,
+            segments=[
+                {
+                    "source_audio_id": second_source,
+                    "start_sec": 0.0,
+                    "end_sec": 1.0,
+                }
+            ],
+            mode="context",
+            context_sec=2.0,
+        )
+        self.assertEqual(
+            [item["role"] for item in start_plan["segments"]],
+            ["context_before", "clip", "context_after"],
+        )
+        self.assertEqual(start_plan["segments"][0]["source_audio_id"], first_source)
+        self.assertAlmostEqual(start_plan["segments"][0]["end_sec"], first_duration, places=6)
+        self.assertEqual(start_plan["segments"][1]["source_audio_id"], second_source)
+        self.assertEqual(start_plan["segments"][1]["start_sec"], 0.0)
+        self.assertGreaterEqual(
+            min(item["start_sec"] for item in start_plan["segments"]), 0.0
+        )
+
+        first_queue_clip = self.library.get_clip(
+            self.library.resolve_target(
+                volume_id="vol-1", target_id="sec-0001-p0001"
+            )["clip_id"]
+        )
+        first_segment = first_queue_clip["current_proposal"]["segment_details"][0]
+        clamped_plan = self.library.build_playback_plan(
+            first_queue_clip["clip"]["clip_id"], mode="context", context_sec=3.0
+        )
+        self.assertEqual(clamped_plan["segments"][0]["role"], "context_before")
+        self.assertEqual(clamped_plan["segments"][0]["start_sec"], 0.0)
+        self.assertAlmostEqual(
+            clamped_plan["segments"][0]["end_sec"],
+            first_segment["start_sec"],
+            places=6,
+        )
+        self.assertTrue(
+            all(
+                item["start_sec"] >= 0.0
+                and item["end_sec"]
+                <= float(item["duration_seconds"] or item["end_sec"])
+                for item in clamped_plan["segments"]
+            )
+        )
+
+    def test_skip_unskip_and_target_kind_filters(self) -> None:
+        self._import()
+        active = self.library.list_queue(scope="active", limit=None)
+        first_id, second_id, third_id = [item["clip_id"] for item in active["items"]]
+
+        direct_speech = self.library.list_queue(
+            scope="active", target_kind="direct_speech", limit=None
+        )
+        self.assertEqual(
+            [item["target_id"] for item in direct_speech["items"]],
+            ["sec-0001-p0002-s001", "sec-0001-p0002-s002"],
+        )
+        paragraphs = self.library.list_queue(
+            scope="all", target_kind="paragraph", limit=None
+        )
+        self.assertEqual(
+            [item["target_id"] for item in paragraphs["items"]],
+            ["sec-0001-p0001", "sec-0001-p0003"],
+        )
+        with self.assertRaises(AnnotationError):
+            self.library.list_queue(target_kind="invalid")
+
+        self.library.skip_clip(first_id)
+        skipped_detail = self.library.get_clip(first_id)
+        self.assertIsNone(skipped_detail["review"])
+        self.assertTrue(skipped_detail["queue"]["skipped"])
+        self.assertTrue(skipped_detail["queue"]["alignment_active"])
+        self.assertFalse(skipped_detail["queue"]["eligible"])
+        self.assertIsNone(skipped_detail["queue"]["position"])
+
+        after_first_skip = self.library.list_queue(scope="active", limit=None)
+        self.assertEqual(after_first_skip["total"], 2)
+        self.assertEqual(after_first_skip["unreviewed_total"], 2)
+        self.assertEqual(
+            [item["queue_position"] for item in after_first_skip["items"]],
+            [1, 2],
+        )
+        self.assertEqual(self.library.review_resume()["clip_id"], second_id)
+        skipped = self.library.list_queue(scope="skipped", limit=None)
+        self.assertEqual(skipped["total"], 1)
+        self.assertTrue(skipped["items"][0]["skipped"])
+        self.assertFalse(skipped["items"][0]["queue_eligible"])
+        self.assertFalse(skipped["items"][0]["reviewed"])
+
+        self.library.skip_clip(second_id)
+        direct_active = self.library.list_queue(
+            scope="active", target_kind="direct_speech", limit=None
+        )
+        self.assertEqual([item["clip_id"] for item in direct_active["items"]], [third_id])
+        direct_skipped = self.library.list_queue(
+            scope="skipped", target_kind="direct_speech", limit=None
+        )
+        self.assertEqual([item["clip_id"] for item in direct_skipped["items"]], [second_id])
+        summary = self.library.summary()
+        self.assertEqual(summary["counts"]["queue_items"], 1)
+        self.assertEqual(summary["counts"]["skipped"], 2)
+        self.assertEqual(summary["counts"]["active_unreviewed"], 1)
+
+        self._import()
+        self.assertTrue(self.library.get_clip(first_id)["queue"]["skipped"])
+        self.library.unskip_clip(first_id)
+        self.assertFalse(self.library.get_clip(first_id)["queue"]["skipped"])
+        self.assertEqual(self.library.list_queue(scope="active", limit=None)["total"], 2)
+
+        self.library.save_review(second_id)
+        second_after_review = self.library.get_clip(second_id)
+        self.assertFalse(second_after_review["queue"]["skipped"])
+        self.assertTrue(second_after_review["queue"]["eligible"])
+        self.assertEqual(self.library.list_queue(scope="active", limit=None)["total"], 3)
+
+    def test_review_trim_metadata_persists_and_publishes_manifest(self) -> None:
+        self._import()
+        clip_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        saved = self.library.save_review(
+            clip_id,
+            start_trimmed=True,
+            end_trimmed=True,
+        )
+        self.assertTrue(saved["review"]["start_trimmed"])
+        self.assertTrue(saved["review"]["end_trimmed"])
+        manifest_path = Path(saved["manifest_files"][0])
+        manifest_rows = [
+            json.loads(line)
+            for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertTrue(manifest_rows[0]["start_trimmed"])
+        self.assertTrue(manifest_rows[0]["end_trimmed"])
+
+        reopened = AnnotationLibrary(self.workspace, self.manifests)
+        reopened_detail = reopened.get_clip(clip_id)
+        self.assertTrue(reopened_detail["review"]["start_trimmed"])
+        self.assertTrue(reopened_detail["review"]["end_trimmed"])
+
+        reopened.save_review(clip_id, notes="keep trim flags")
+        kept = reopened.get_clip(clip_id)["review"]
+        self.assertTrue(kept["start_trimmed"])
+        self.assertTrue(kept["end_trimmed"])
+        self.assertEqual(kept["notes"], "keep trim flags")
+
+        reopened.save_review(clip_id, end_trimmed=False)
+        changed = reopened.get_clip(clip_id)["review"]
+        self.assertTrue(changed["start_trimmed"])
+        self.assertFalse(changed["end_trimmed"])
+
+        partial_id = reopened.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0001"
+        )["clip_id"]
+        inherited = reopened.save_review(partial_id)["review"]
+        self.assertTrue(inherited["start_trimmed"])
+        self.assertFalse(inherited["end_trimmed"])
+
+        with self.assertRaises(AnnotationError):
+            reopened.save_review(clip_id, start_trimmed="yes")  # type: ignore[arg-type]
 
     def test_explicit_audio_part_order_and_missing_audio_are_recorded(self) -> None:
         self._import(audio_parts=[self.audio_b, self.audio_a])
