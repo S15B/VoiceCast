@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -14,6 +15,8 @@ from actor_voice_id.annotation import (
     AnnotationLibrary,
     AnnotationImportError,
 )
+from actor_voice_id.annotation.library import QueueFilters, normalize_queue_filters
+from actor_voice_id.annotation.models import stable_role_id
 
 try:  # pragma: no cover - supports both discovery roots
     from .fixtures import (
@@ -83,6 +86,27 @@ class AnnotationLibraryTests(unittest.TestCase):
             alignment_jsonl=alignment_path or self.align_v1,
             **kwargs,
         )
+
+    def _alignment_with_paragraph_p0003_found(self, path: Path) -> Path:
+        rows = alignment_rows(self.audio_a, self.audio_b)
+        for row in rows:
+            if row["target_id"] == "sec-0001-p0003":
+                row.pop("reason", None)
+                row.update(
+                    {
+                        "status": "found",
+                        "segments": [
+                            {
+                                "audio_file": str(self.audio_a),
+                                "start_sec": 0.0,
+                                "end_sec": 0.8,
+                            }
+                        ],
+                        "start_trimmed": False,
+                        "end_trimmed": False,
+                    }
+                )
+        return write_alignment_jsonl(path, rows)
 
     def test_import_preserves_intervals_flags_and_orders_queue(self) -> None:
         result = self._import()
@@ -1015,7 +1039,8 @@ class AnnotationLibraryTests(unittest.TestCase):
             notes="Проверено на слух",
         )
         self.assertEqual(saved["review"]["role"]["display_name"], "староста деревни")
-        self.assertEqual(saved["review"]["role"]["scope_kind"], "story")
+        self.assertNotIn("scope_kind", saved["review"]["role"])
+        self.assertNotIn("scope_label", saved["review"]["role"])
         self.assertEqual(saved["review"]["actor"]["display_name"], "Анна Петрова")
         self.assertEqual(
             saved["review"]["cast_credit"]["source_sheet"], "Лист1"
@@ -1059,7 +1084,7 @@ class AnnotationLibraryTests(unittest.TestCase):
         )
         self.assertEqual(manifest_rows[0]["role_evidence"], "Ремарка и контекст сцены")
 
-    def test_roles_keep_story_and_scene_scope_and_are_reusable(self) -> None:
+    def test_roles_are_global_and_reused_across_sections(self) -> None:
         self._import(volume_id="vol-1", volume_number=1, recording_id="rec-1")
         align_v2 = write_alignment_jsonl(
             self.tmp / "align-v2.jsonl", alignment_rows(self.audio_a, self.audio_b)
@@ -1106,12 +1131,17 @@ class AnnotationLibraryTests(unittest.TestCase):
         self.assertTrue(first["created"])
         self.assertFalse(repeated["created"])
         self.assertEqual(first["role_id"], repeated["role_id"])
-        self.assertNotEqual(first["role_id"], second["role_id"])
-        self.assertNotEqual(scene_one["role_id"], scene_two["role_id"])
-        self.assertIn("том 1", first["scope_label"])
-        self.assertIn("том 2", second["scope_label"])
-        self.assertIn("сцена scene-01", scene_one["scope_label"])
-        self.assertIn("сцена scene-02", scene_two["scope_label"])
+        self.assertEqual(first["role_id"], second["role_id"])
+        self.assertEqual(first["role_id"], scene_one["role_id"])
+        self.assertEqual(first["role_id"], scene_two["role_id"])
+        for role in (first, repeated, second, scene_one, scene_two):
+            self.assertNotIn("scope_kind", role)
+            self.assertNotIn("scope_label", role)
+            self.assertNotIn("section_id", role)
+        self.assertEqual(
+            first["role_id"],
+            stable_role_id(normalized_name="староста"),
+        )
 
         first_clip = self.library.resolve_target(
             volume_id="vol-1", target_id="sec-0001-p0002-s001"
@@ -1133,9 +1163,137 @@ class AnnotationLibraryTests(unittest.TestCase):
         self.assertEqual(second_review["role_id"], first["role_id"])
         self.assertEqual(second_review["scene_id"], "scene-01")
         options = reopened.list_roles(query="староста")
+        self.assertEqual([item["role_id"] for item in options], [first["role_id"]])
+
+    def test_legacy_scoped_roles_are_merged_and_manifests_reexported(self) -> None:
+        self._import()
+        first_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        second_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s002"
+        )["clip_id"]
+        self.library.save_review(first_id, role_id="", actor_id="")
+        self.library.save_review(second_id, role_id="", actor_id="")
+        global_role_id = stable_role_id(normalized_name="бельзедор")
+
+        with sqlite3.connect(self.workspace / "library.sqlite3") as connection:
+            connection.execute("DROP TABLE roles")
+            connection.execute(
+                """
+                CREATE TABLE roles (
+                    role_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    normalized_name TEXT NOT NULL,
+                    scope_kind TEXT NOT NULL,
+                    volume_id TEXT NOT NULL DEFAULT '',
+                    section_id TEXT NOT NULL DEFAULT '',
+                    scene_id TEXT NOT NULL DEFAULT '',
+                    origin TEXT NOT NULL DEFAULT 'manual',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "CREATE UNIQUE INDEX idx_roles_identity ON roles("
+                "normalized_name, scope_kind, volume_id, section_id, scene_id)"
+            )
+            connection.executemany(
+                "INSERT INTO roles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "role-old-sec1",
+                        "Бельзедор",
+                        "бельзедор",
+                        "story",
+                        "vol-1",
+                        "sec-0001",
+                        "",
+                        "manual",
+                        "2026-01-01T00:00:01+00:00",
+                        "2026-01-01T00:00:01+00:00",
+                    ),
+                    (
+                        "role-old-sec2",
+                        "бельзедор",
+                        "бельзедор",
+                        "story",
+                        "vol-1",
+                        "sec-0002",
+                        "",
+                        "manual",
+                        "2026-01-01T00:00:02+00:00",
+                        "2026-01-01T00:00:02+00:00",
+                    ),
+                ],
+            )
+            connection.execute(
+                "UPDATE reviews SET role_id = 'role-old-sec1' WHERE clip_id = ?",
+                (first_id,),
+            )
+            connection.execute(
+                "UPDATE reviews SET role_id = 'role-old-sec2' WHERE clip_id = ?",
+                (second_id,),
+            )
+            connection.commit()
+
+        manifest_path = self.manifests / "reviews" / "vol-1.jsonl"
+        self.library.export_reviews()
+        before = manifest_path.read_text(encoding="utf-8")
+        self.assertIn("role-old-sec1", before)
+        self.assertIn("role-old-sec2", before)
+
+        reopened = AnnotationLibrary(self.workspace, self.manifests)
+        with sqlite3.connect(self.workspace / "library.sqlite3") as connection:
+            connection.row_factory = sqlite3.Row
+            role_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(roles)").fetchall()
+            }
+            self.assertNotIn("scope_kind", role_columns)
+            self.assertNotIn("section_id", role_columns)
+            role_rows = [
+                dict(row)
+                for row in connection.execute("SELECT * FROM roles").fetchall()
+            ]
+            self.assertEqual(len(role_rows), 1)
+            self.assertEqual(role_rows[0]["role_id"], global_role_id)
+            self.assertEqual(role_rows[0]["normalized_name"], "бельзедор")
+            review_roles = {
+                row["clip_id"]: row["role_id"]
+                for row in connection.execute(
+                    "SELECT clip_id, role_id FROM reviews WHERE clip_id IN (?, ?)",
+                    (first_id, second_id),
+                ).fetchall()
+            }
+            self.assertEqual(
+                review_roles,
+                {first_id: global_role_id, second_id: global_role_id},
+            )
+
+        after = manifest_path.read_text(encoding="utf-8")
+        manifest_rows = [
+            json.loads(line) for line in after.splitlines() if line.strip()
+        ]
+        self.assertEqual(len(manifest_rows), 2)
         self.assertEqual(
-            {item["role_id"] for item in options},
-            {first["role_id"], second["role_id"], scene_one["role_id"], scene_two["role_id"]},
+            {row["role_id"] for row in manifest_rows},
+            {global_role_id},
+        )
+        self.assertNotIn("role-old-", after)
+        self.assertEqual(
+            [
+                item["clip_id"]
+                for item in reopened.list_queue(
+                    scope="active", role_id=global_role_id, limit=None
+                )["items"]
+            ],
+            [first_id, second_id],
+        )
+        self.assertEqual(
+            [role["role_id"] for role in reopened.list_roles(query="бельзедор")],
+            [global_role_id],
         )
 
     def test_review_labels_allow_unknown_values_and_validate_references(self) -> None:
@@ -1228,6 +1386,443 @@ class AnnotationLibraryTests(unittest.TestCase):
         anna = reopened.list_actors(query="Анна")[0]
         self.assertIn((anna["actor_id"], "матрос"), links)
         self.assertIn((anna["actor_id"], "староста деревни"), links)
+
+    def test_advanced_queue_duration_source_and_cross_file_filters(self) -> None:
+        self._import()
+        active = self.library.list_queue(scope="active", limit=None)["items"]
+        by_target = {item["target_id"]: item for item in active}
+        paragraph = by_target["sec-0001-p0001"]
+        cross = by_target["sec-0001-p0002-s001"]
+        second = by_target["sec-0001-p0002-s002"]
+
+        self.assertAlmostEqual(paragraph["duration_seconds"], 1.5)
+        self.assertAlmostEqual(cross["duration_seconds"], 3.2)
+        self.assertAlmostEqual(second["duration_seconds"], 1.6)
+        self.assertTrue(paragraph["start_trimmed"])
+        self.assertTrue(cross["cross_file"])
+        self.assertFalse(second["cross_file"])
+
+        source_a = paragraph["source_audio_ids"][0]
+        source_b = second["source_audio_ids"][0]
+        self.assertNotEqual(source_a, source_b)
+        self.assertEqual(set(cross["source_audio_ids"]), {source_a, source_b})
+
+        def targets(**kwargs: object) -> list[str]:
+            return [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="active", limit=None, **kwargs
+                )["items"]
+            ]
+
+        self.assertEqual(
+            targets(duration_min=1.5, duration_max=1.5),
+            ["sec-0001-p0001"],
+        )
+        self.assertEqual(
+            targets(duration_min=3.2, duration_max=3.2),
+            ["sec-0001-p0002-s001"],
+        )
+        self.assertEqual(
+            targets(duration_min=1.6, duration_max=1.6),
+            ["sec-0001-p0002-s002"],
+        )
+        self.assertEqual(
+            targets(source_audio_id=source_a),
+            ["sec-0001-p0001", "sec-0001-p0002-s001"],
+        )
+        self.assertEqual(
+            targets(source_audio_id=source_b),
+            ["sec-0001-p0002-s001", "sec-0001-p0002-s002"],
+        )
+        self.assertEqual(targets(cross_file=True), ["sec-0001-p0002-s001"])
+        self.assertEqual(
+            targets(cross_file=False),
+            ["sec-0001-p0001", "sec-0001-p0002-s002"],
+        )
+
+        self.library.save_review(
+            paragraph["clip_id"],
+            segments=[
+                {
+                    "source_audio_id": source_b,
+                    "start_sec": 0.5,
+                    "end_sec": 3.5,
+                }
+            ],
+        )
+        self.assertEqual(
+            targets(duration_min=3.0, duration_max=3.0),
+            ["sec-0001-p0001"],
+        )
+        self.assertNotIn("sec-0001-p0001", targets(duration_max=1.6))
+        self.assertEqual(
+            targets(source_audio_id=source_b),
+            ["sec-0001-p0001", "sec-0001-p0002-s001", "sec-0001-p0002-s002"],
+        )
+        self.assertEqual(
+            targets(source_audio_id=source_a),
+            ["sec-0001-p0002-s001"],
+        )
+
+        self.library.save_review(
+            cross["clip_id"],
+            segments=[
+                {
+                    "source_audio_id": source_a,
+                    "start_sec": 3.0,
+                    "end_sec": 4.0,
+                }
+            ],
+        )
+        self.assertEqual(targets(cross_file=True), [])
+        self.assertEqual(
+            targets(cross_file=False),
+            ["sec-0001-p0001", "sec-0001-p0002-s001", "sec-0001-p0002-s002"],
+        )
+        self.assertEqual(
+            targets(duration_min=1.0, duration_max=1.0),
+            ["sec-0001-p0002-s001"],
+        )
+        self.assertEqual(targets(source_audio_id=source_b), ["sec-0001-p0001", "sec-0001-p0002-s002"])
+
+    def test_advanced_queue_actor_role_completeness_quality_and_trim_filters(self) -> None:
+        fourth_alignment = self._alignment_with_paragraph_p0003_found(
+            self.tmp / "align-fourth.jsonl"
+        )
+        self._import(alignment_path=fourth_alignment)
+        unreviewed_ids = [
+            item["target_id"]
+            for item in self.library.list_queue(scope="active", limit=None)["items"]
+        ]
+        self.assertEqual(
+            self.library.list_queue(
+                scope="active", label_completeness="both_present", limit=None
+            )["total"],
+            0,
+        )
+        self.assertEqual(
+            [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="active", label_completeness="both_missing", limit=None
+                )["items"]
+            ],
+            unreviewed_ids,
+        )
+        self.assertEqual(
+            [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="active", label_completeness="missing_actor", limit=None
+                )["items"]
+            ],
+            unreviewed_ids,
+        )
+        self.assertEqual(
+            [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="active", review_state="unreviewed", limit=None
+                )["items"]
+            ],
+            unreviewed_ids,
+        )
+        self.assertEqual(
+            self.library.list_queue(
+                scope="active", review_state="reviewed", limit=None
+            )["total"],
+            0,
+        )
+
+        self.library.import_cast_credits(self.cast_csv)
+        actors = {
+            actor["display_name"]: actor
+            for actor in self.library.list_actors(limit=None)
+        }
+        anna = actors["Анна Петрова"]
+        story_role = self.library.create_role("староста")
+        other_role = self.library.create_role("матрос")
+        self.assertNotEqual(story_role["role_id"], other_role["role_id"])
+
+        active = self.library.list_queue(scope="active", limit=None)["items"]
+        by_target = {item["target_id"]: item for item in active}
+        paragraph = by_target["sec-0001-p0001"]
+        cross = by_target["sec-0001-p0002-s001"]
+        second = by_target["sec-0001-p0002-s002"]
+        fourth = by_target["sec-0001-p0003"]
+
+        self.library.save_review(
+            paragraph["clip_id"],
+            actor_id=anna["actor_id"],
+            role_id=story_role["role_id"],
+            quality_flags=["music"],
+            start_trimmed=True,
+            end_trimmed=False,
+        )
+        self.library.save_review(
+            cross["clip_id"],
+            actor_id=anna["actor_id"],
+            role_id="",
+            quality_flags=["music", "strong_effects"],
+            start_trimmed=False,
+            end_trimmed=True,
+        )
+        self.library.save_review(
+            second["clip_id"],
+            actor_id="",
+            role_id=other_role["role_id"],
+            start_trimmed=False,
+            end_trimmed=False,
+        )
+        self.library.save_review(
+            fourth["clip_id"],
+            actor_id="",
+            role_id="",
+            quality_flags=["custom_flag"],
+            start_trimmed=False,
+            end_trimmed=False,
+        )
+
+        def targets(**kwargs: object) -> list[str]:
+            return [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="active", limit=None, **kwargs
+                )["items"]
+            ]
+
+        self.assertEqual(
+            targets(actor_id=anna["actor_id"]),
+            ["sec-0001-p0001", "sec-0001-p0002-s001"],
+        )
+        self.assertEqual(targets(role_id=story_role["role_id"]), ["sec-0001-p0001"])
+        self.assertEqual(targets(role_id=other_role["role_id"]), ["sec-0001-p0002-s002"])
+        self.assertEqual(targets(label_completeness="both_present"), ["sec-0001-p0001"])
+        self.assertEqual(
+            targets(label_completeness="missing_actor"),
+            ["sec-0001-p0002-s002", "sec-0001-p0003"],
+        )
+        self.assertEqual(
+            targets(label_completeness="missing_role"),
+            ["sec-0001-p0002-s001", "sec-0001-p0003"],
+        )
+        self.assertEqual(targets(label_completeness="both_missing"), ["sec-0001-p0003"])
+        self.assertEqual(
+            targets(review_state="reviewed"),
+            [
+                "sec-0001-p0001",
+                "sec-0001-p0002-s001",
+                "sec-0001-p0002-s002",
+                "sec-0001-p0003",
+            ],
+        )
+        self.assertEqual(targets(review_state="unreviewed"), [])
+        self.assertEqual(
+            targets(review_state="reviewed", label_completeness="both_missing"),
+            ["sec-0001-p0003"],
+        )
+        self.assertEqual(
+            targets(quality_flag="music"),
+            ["sec-0001-p0001", "sec-0001-p0002-s001"],
+        )
+        self.assertEqual(targets(quality_flag="strong_effects"), ["sec-0001-p0002-s001"])
+        self.assertEqual(targets(quality_flag="custom_flag"), ["sec-0001-p0003"])
+        quality_option_values = {
+            item["value"] for item in self.library.queue_filter_options()["quality_flags"]
+        }
+        self.assertIn("custom_flag", quality_option_values)
+        self.assertEqual(targets(start_trimmed=True), ["sec-0001-p0001"])
+        self.assertEqual(
+            targets(start_trimmed=False),
+            ["sec-0001-p0002-s001", "sec-0001-p0002-s002", "sec-0001-p0003"],
+        )
+        self.assertEqual(targets(end_trimmed=True), ["sec-0001-p0002-s001"])
+        self.assertEqual(
+            targets(end_trimmed=False),
+            ["sec-0001-p0001", "sec-0001-p0002-s002", "sec-0001-p0003"],
+        )
+        self.assertEqual(
+            targets(
+                actor_id=anna["actor_id"],
+                quality_flag="music",
+                end_trimmed=False,
+            ),
+            ["sec-0001-p0001"],
+        )
+        self.assertEqual(
+            targets(
+                role_id=other_role["role_id"],
+                start_trimmed=False,
+                cross_file=False,
+            ),
+            ["sec-0001-p0002-s002"],
+        )
+
+    def test_advanced_queue_source_ids_are_distinct_across_volumes(self) -> None:
+        self._import(volume_id="vol-1", volume_number=1, recording_id="rec-1")
+        alignment_v2 = write_alignment_jsonl(
+            self.tmp / "align-vol2.jsonl",
+            alignment_rows(self.audio_a, self.audio_b),
+        )
+        self._import(
+            volume_id="vol-2",
+            volume_number=2,
+            recording_id="rec-2",
+            text_path=self.text_v2,
+            alignment_path=alignment_v2,
+        )
+
+        first_story = self.library.list_queue(
+            scope="active",
+            story_id="vol-1:sec-0001",
+            limit=None,
+        )
+        second_story = self.library.list_queue(
+            scope="active",
+            story_id="vol-2:sec-0001",
+            limit=None,
+        )
+        self.assertEqual(first_story["total"], 3)
+        self.assertEqual(second_story["total"], 3)
+        self.assertEqual({item["volume_id"] for item in first_story["items"]}, {"vol-1"})
+        self.assertEqual({item["volume_id"] for item in second_story["items"]}, {"vol-2"})
+        self.assertEqual(
+            [item["volume_id"] for item in self.library.list_queue(volume_id="vol-1", limit=None)["items"]],
+            ["vol-1", "vol-1", "vol-1"],
+        )
+        self.assertEqual(
+            [item["recording_id"] for item in self.library.list_queue(recording_id="rec-2", limit=None)["items"]],
+            ["rec-2", "rec-2", "rec-2"],
+        )
+        combined = self.library.list_queue(
+            scope="active",
+            volume_id="vol-2",
+            story_id="vol-2:sec-0001",
+            recording_id="rec-2",
+            duration_min=1.6,
+            duration_max=1.6,
+            limit=None,
+        )
+        self.assertEqual([item["target_id"] for item in combined["items"]], ["sec-0001-p0002-s002"])
+
+        options = self.library.queue_filter_options()
+        self.assertEqual(
+            {(section["volume_id"], section["section_id"]) for section in options["sections"]},
+            {("vol-1", "sec-0001"), ("vol-2", "sec-0001")},
+        )
+
+    def test_queue_filter_validation_rejects_invalid_durations(self) -> None:
+        self._import()
+        invalid_values = (
+            {"duration_min": -0.1},
+            {"duration_max": -1},
+            {"duration_min": math.nan},
+            {"duration_max": math.inf},
+            {"duration_min": "not-a-number"},
+            {"duration_min": True},
+            {"duration_min": 2.0, "duration_max": 1.0},
+        )
+        for kwargs in invalid_values:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(AnnotationError):
+                    self.library.list_queue(**kwargs)
+        with self.assertRaises(AnnotationError):
+            normalize_queue_filters(story_id="sec-0001")
+        with self.assertRaises(AnnotationError):
+            self.library.list_queue(label_completeness="unknown")
+        with self.assertRaises(AnnotationError):
+            self.library.list_queue(review_state="unknown")
+
+    def test_next_unreviewed_uses_filters_and_reading_order(self) -> None:
+        fourth_alignment = self._alignment_with_paragraph_p0003_found(
+            self.tmp / "align-fourth.jsonl"
+        )
+        self._import(alignment_path=fourth_alignment)
+        active = self.library.list_queue(scope="active", limit=None)["items"]
+        first, cross, second, fourth = active
+        filters = QueueFilters(duration_max=2.0)
+        self.assertEqual(
+            self.library.next_unreviewed_clip_id(
+                first["clip_id"], queue_filters=filters
+            ),
+            second["clip_id"],
+        )
+        self.assertIsNone(
+            self.library.next_unreviewed_clip_id(
+                fourth["clip_id"], queue_filters=filters
+            )
+        )
+
+        source_id = first["source_audio_ids"][0]
+        self.library.save_review(
+            first["clip_id"],
+            segments=[
+                {
+                    "source_audio_id": source_id,
+                    "start_sec": 0.0,
+                    "end_sec": 3.0,
+                }
+            ],
+        )
+        self.assertEqual(
+            [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="active", filters=filters, limit=None
+                )["items"]
+            ],
+            ["sec-0001-p0002-s002", "sec-0001-p0003"],
+        )
+        self.assertEqual(
+            self.library.next_unreviewed_clip_id(
+                first["clip_id"], queue_filters=filters
+            ),
+            second["clip_id"],
+        )
+
+    def test_paragraph_targets_inherit_previous_non_speech_labels(self) -> None:
+        fourth_alignment = self._alignment_with_paragraph_p0003_found(
+            self.tmp / "align-fourth.jsonl"
+        )
+        self._import(alignment_path=fourth_alignment)
+        self.library.import_cast_credits(self.cast_csv)
+        actor = self.library.list_actors(query="Анна", limit=1)[0]
+        role = self.library.create_role(
+            "матрос",
+            scope_kind="story",
+            volume_id="vol-1",
+            section_id="sec-0001",
+        )
+        credit = self.library.cast_candidates(role_id=role["role_id"], limit=None)[0]
+        first_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0001"
+        )["clip_id"]
+        self.library.save_review(
+            first_id,
+            actor_id=actor["actor_id"],
+            role_id=role["role_id"],
+            cast_credit_id=credit["cast_credit_id"],
+        )
+
+        fourth_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0003"
+        )["clip_id"]
+        defaults = self.library.get_clip(fourth_id)["label_defaults"]
+        self.assertEqual(defaults["actor_id"], actor["actor_id"])
+        self.assertEqual(defaults["role_id"], role["role_id"])
+        self.assertEqual(defaults["cast_credit_id"], credit["cast_credit_id"])
+        self.assertEqual(defaults["source_clip_id"], first_id)
+
+        direct_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        self.assertEqual(self.library.get_clip(direct_id)["label_defaults"], {})
+
+        saved = self.library.save_review(fourth_id)["review"]
+        self.assertEqual(saved["actor_id"], actor["actor_id"])
+        self.assertEqual(saved["role_id"], role["role_id"])
+        self.assertEqual(saved["cast_credit_id"], credit["cast_credit_id"])
 
     def test_invalid_alignment_target_raises_import_error(self) -> None:
         invalid = write_alignment_jsonl(

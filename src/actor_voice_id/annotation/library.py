@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
 import sqlite3
 import tempfile
@@ -26,7 +27,6 @@ from .models import (
     MAX_COLLECTION_VOLUMES,
     PREPARATION_RUN_SCHEMA_VERSION,
     QUALITY_FLAG_CATALOG,
-    ROLE_SCOPE_KINDS,
     AnnotationError,
     AnnotationImportError,
     AnnotationNotFoundError,
@@ -70,6 +70,91 @@ DEFAULT_PINNED_ROLE_KEYS = (
     "бельзедор",
     "майно дегатти",
 )
+LABEL_COMPLETENESS_FILTERS = (
+    "both_present",
+    "missing_actor",
+    "missing_role",
+    "both_missing",
+)
+REVIEW_STATE_FILTERS = ("reviewed", "unreviewed")
+
+
+@dataclass(frozen=True)
+class QueueFilters:
+    """Validated advanced queue filters shared by the library and web UI."""
+
+    volume_id: str | None = None
+    story_id: str | None = None
+    recording_id: str | None = None
+    source_audio_id: str | None = None
+    duration_min: float | None = None
+    duration_max: float | None = None
+    actor_id: str | None = None
+    role_id: str | None = None
+    review_state: str | None = None
+    label_completeness: str | None = None
+    quality_flag: str | None = None
+    start_trimmed: bool | None = None
+    end_trimmed: bool | None = None
+    cross_file: bool | None = None
+
+    @property
+    def active_count(self) -> int:
+        count = sum(
+            1
+            for value in (
+                self.volume_id,
+                self.story_id,
+                self.recording_id,
+                self.source_audio_id,
+                self.actor_id,
+                self.role_id,
+                self.review_state,
+                self.label_completeness,
+                self.quality_flag,
+                self.start_trimmed,
+                self.end_trimmed,
+                self.cross_file,
+            )
+            if value not in (None, "")
+        )
+        if self.duration_min is not None or self.duration_max is not None:
+            count += 1
+        return count
+
+    def story_parts(self) -> tuple[str | None, str | None]:
+        if not self.story_id:
+            return None, None
+        volume_id, section_id = self.story_id.split(":", 1)
+        return volume_id, section_id
+
+    def as_query_params(self) -> dict[str, str]:
+        params: dict[str, str] = {}
+        for key in (
+            "volume_id",
+            "story_id",
+            "recording_id",
+            "source_audio_id",
+            "actor_id",
+            "role_id",
+            "review_state",
+            "label_completeness",
+            "quality_flag",
+        ):
+            value = getattr(self, key)
+            if value:
+                params[key] = str(value)
+        if self.duration_min is not None:
+            params["duration_min"] = format(self.duration_min, ".15g")
+        if self.duration_max is not None:
+            params["duration_max"] = format(self.duration_max, ".15g")
+        if self.start_trimmed is not None:
+            params["start_trimmed"] = "1" if self.start_trimmed else "0"
+        if self.end_trimmed is not None:
+            params["end_trimmed"] = "1" if self.end_trimmed else "0"
+        if self.cross_file is not None:
+            params["cross_file"] = "1" if self.cross_file else "0"
+        return params
 
 
 def _thread_lock_for(key: str) -> threading.RLock:
@@ -372,6 +457,136 @@ def _bool_flag(value: Any, default: bool, field_name: str) -> bool:
     return value
 
 
+def _optional_queue_identifier(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    return validate_identifier(cleaned, field_name)
+
+
+def _optional_queue_duration(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        value = cleaned
+    if isinstance(value, bool):
+        raise AnnotationError(f"{field_name} must be a finite non-negative number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise AnnotationError(
+            f"{field_name} must be a finite non-negative number"
+        ) from exc
+    if not math.isfinite(number) or number < 0.0:
+        raise AnnotationError(f"{field_name} must be a finite non-negative number")
+    return number
+
+
+def _optional_queue_bool(value: Any, field_name: str) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in ("1", "true", "yes", "on"):
+            return True
+        if cleaned in ("0", "false", "no", "off"):
+            return False
+    raise AnnotationError(f"{field_name} must be boolean")
+
+
+def normalize_queue_filters(
+    *,
+    volume_id: Any = None,
+    story_id: Any = None,
+    recording_id: Any = None,
+    source_audio_id: Any = None,
+    duration_min: Any = None,
+    duration_max: Any = None,
+    actor_id: Any = None,
+    role_id: Any = None,
+    review_state: Any = None,
+    label_completeness: Any = None,
+    quality_flag: Any = None,
+    start_trimmed: Any = None,
+    end_trimmed: Any = None,
+    cross_file: Any = None,
+) -> QueueFilters:
+    """Validate and normalize advanced queue filter values."""
+    volume_key = _optional_queue_identifier(volume_id, "volume_id")
+    recording_key = _optional_queue_identifier(recording_id, "recording_id")
+    source_key = _optional_queue_identifier(source_audio_id, "source_audio_id")
+    actor_key = _optional_queue_identifier(actor_id, "actor_id")
+    role_key = _optional_queue_identifier(role_id, "role_id")
+
+    story_key: str | None = None
+    if story_id is not None and str(story_id).strip():
+        raw_story = str(story_id).strip()
+        parts = raw_story.split(":")
+        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+            raise AnnotationError(
+                "story_id must combine stable IDs as volume_id:section_id"
+            )
+        story_volume_id = validate_identifier(parts[0].strip(), "story volume_id")
+        story_section_id = validate_identifier(parts[1].strip(), "story section_id")
+        story_key = f"{story_volume_id}:{story_section_id}"
+
+    minimum = _optional_queue_duration(duration_min, "duration_min")
+    maximum = _optional_queue_duration(duration_max, "duration_max")
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise AnnotationError("duration_min must not exceed duration_max")
+
+    completeness: str | None = None
+    if label_completeness is not None and str(label_completeness).strip():
+        completeness = str(label_completeness).strip()
+        if completeness not in LABEL_COMPLETENESS_FILTERS:
+            raise AnnotationError(
+                "label_completeness must be one of "
+                + ", ".join(LABEL_COMPLETENESS_FILTERS)
+            )
+
+    review_state_value: str | None = None
+    if review_state is not None and str(review_state).strip():
+        review_state_value = str(review_state).strip()
+        if review_state_value not in REVIEW_STATE_FILTERS:
+            raise AnnotationError(
+                "review_state must be one of " + ", ".join(REVIEW_STATE_FILTERS)
+            )
+
+    quality: str | None = None
+    if quality_flag is not None and str(quality_flag).strip():
+        quality = str(quality_flag).strip()
+        if len(quality) > 128:
+            raise AnnotationError("quality_flag is too long (max 128 characters)")
+
+    return QueueFilters(
+        volume_id=volume_key,
+        story_id=story_key,
+        recording_id=recording_key,
+        source_audio_id=source_key,
+        duration_min=minimum,
+        duration_max=maximum,
+        actor_id=actor_key,
+        role_id=role_key,
+        review_state=review_state_value,
+        label_completeness=completeness,
+        quality_flag=quality,
+        start_trimmed=_optional_queue_bool(start_trimmed, "start_trimmed"),
+        end_trimmed=_optional_queue_bool(end_trimmed, "end_trimmed"),
+        cross_file=_optional_queue_bool(cross_file, "cross_file"),
+    )
+
+
 def _validate_alignment_rows(
     alignment_path: Path,
     rows: list[dict[str, Any]],
@@ -599,8 +814,35 @@ class AnnotationLibrary:
         self.manifests_dir = Path(manifests_dir).expanduser().resolve()
         self._publication_lock_path = self.workspace / ".publication.lock"
         self._publication_thread_lock = _thread_lock_for(str(self._publication_lock_path))
-        initialize(self.db_path)
+        role_id_map = initialize(self.db_path)
         self._ensure_default_role_pins()
+        if role_id_map:
+            self._rewrite_manifest_role_ids(role_id_map)
+
+    def _rewrite_manifest_role_ids(self, role_id_map: dict[str, str]) -> None:
+        reviews_dir = self.manifests_dir / "reviews"
+        if not reviews_dir.is_dir():
+            return
+        with self._publication_lock():
+            for path in sorted(reviews_dir.glob("*.jsonl")):
+                try:
+                    records = [
+                        json.loads(line)
+                        for line in path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                except (OSError, json.JSONDecodeError):
+                    continue
+                changed = False
+                for record in records:
+                    if not isinstance(record, dict):
+                        continue
+                    role_id = record.get("role_id")
+                    if isinstance(role_id, str) and role_id in role_id_map:
+                        record["role_id"] = role_id_map[role_id]
+                        changed = True
+                if changed:
+                    write_jsonl(records, str(path))
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -1133,60 +1375,21 @@ class AnnotationLibrary:
             ) from exc
 
     @staticmethod
-    def _role_scope_label(row: dict[str, Any]) -> str:
-        scope_kind = str(row.get("scope_kind") or "")
-        if scope_kind == "collection":
-            return "весь сборник"
-        parts: list[str] = []
-        display_number = row.get("display_number")
-        if display_number is not None:
-            parts.append(f"том {display_number}")
-        elif row.get("volume_id"):
-            parts.append(str(row["volume_id"]))
-        if row.get("section_id"):
-            section_label = str(row["section_id"])
-            if row.get("section_title"):
-                section_label += f" ({row['section_title']})"
-            parts.append(section_label)
-        if row.get("scene_id"):
-            parts.append(f"сцена {row['scene_id']}")
-        return " · ".join(parts) or "—"
-
-    @staticmethod
     def _role_select_sql() -> str:
         return """
             SELECT
                 r.role_id,
                 r.display_name,
                 r.normalized_name,
-                r.scope_kind,
-                r.volume_id,
-                r.section_id,
-                r.scene_id,
                 r.origin,
                 r.created_at,
-                r.updated_at,
-                v.display_number,
-                v.title AS volume_title,
-                s.title AS section_title
+                r.updated_at
             FROM roles r
-            LEFT JOIN volumes v ON v.volume_id = r.volume_id
-            LEFT JOIN sections s
-              ON s.volume_id = r.volume_id
-             AND s.section_id = r.section_id
-             AND s.text_revision = (
-                 SELECT tr.text_revision
-                 FROM text_revisions tr
-                 WHERE tr.volume_id = r.volume_id AND tr.is_current = 1
-                 ORDER BY tr.imported_at DESC
-                 LIMIT 1
-             )
         """
 
     def _role_view(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         item = dict(row)
         item["name"] = item["display_name"]
-        item["scope_label"] = self._role_scope_label(item)
         return item
 
     @staticmethod
@@ -1679,27 +1882,8 @@ class AnnotationLibrary:
         section_id: str | None = None,
         scene_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        del volume_id, section_id, scene_id
         query_key = normalize_label(query)
-
-        def context_rank(row: dict[str, Any]) -> int:
-            same_volume = bool(volume_id and row["volume_id"] == volume_id)
-            same_section = bool(
-                same_volume and section_id and row["section_id"] == section_id
-            )
-            if (
-                row["scope_kind"] == "scene"
-                and same_section
-                and scene_id
-                and row["scene_id"] == scene_id
-            ):
-                return 0
-            if row["scope_kind"] == "story" and same_section:
-                return 1
-            if row["scope_kind"] == "collection":
-                return 2
-            if row["scope_kind"] == "scene" and same_section:
-                return 3
-            return 4
 
         def sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
             normalized = row["normalized_name"]
@@ -1713,7 +1897,6 @@ class AnnotationLibrary:
                 match_rank = 2
             return (
                 match_rank,
-                context_rank(row),
                 row["display_name"].casefold(),
                 row["role_id"],
             )
@@ -1738,9 +1921,6 @@ class AnnotationLibrary:
         rows = self._sort_roles(
             rows,
             query=query,
-            volume_id=volume_id,
-            section_id=section_id,
-            scene_id=scene_id,
         )
         views = [self._role_view(row) for row in rows]
         if limit is not None:
@@ -1756,76 +1936,35 @@ class AnnotationLibrary:
         section_id: str | None = None,
         scene_id: str | None = None,
     ) -> dict[str, Any]:
+        del scope_kind, volume_id, section_id, scene_id
         display_name = normalize_required_text(name, "role name")
         if len(display_name) > 256:
             raise AnnotationError("role name is too long (max 256 characters)")
         normalized_name = normalize_label(display_name)
         if not normalized_name:
             raise AnnotationError("role name cannot be normalized")
-
-        volume_key = (volume_id or "").strip()
-        section_key = (section_id or "").strip()
-        scene_key = (scene_id or "").strip()
-        if scope_kind is None or not str(scope_kind).strip():
-            scope = "story" if volume_key and section_key else "collection"
-        else:
-            scope = str(scope_kind).strip()
-        if scope not in ROLE_SCOPE_KINDS:
-            raise AnnotationError(
-                "role scope_kind must be one of: " + ", ".join(ROLE_SCOPE_KINDS)
-            )
-        if scope == "collection":
-            volume_key = ""
-            section_key = ""
-            scene_key = ""
-        elif scope == "story":
-            if not volume_key or not section_key:
-                raise AnnotationError(
-                    "story-scoped role requires volume_id and section_id"
-                )
-            volume_key = validate_identifier(volume_key, "volume_id")
-            section_key = validate_identifier(section_key, "section_id")
-            scene_key = ""
-        else:
-            if not volume_key or not section_key or not scene_key:
-                raise AnnotationError(
-                    "scene-scoped role requires volume_id, section_id, and scene_id"
-                )
-            volume_key = validate_identifier(volume_key, "volume_id")
-            section_key = validate_identifier(section_key, "section_id")
-            scene_key = validate_identifier(scene_key, "scene_id")
-
-        role_id = stable_role_id(
-            normalized_name=normalized_name,
-            scope_kind=scope,
-            volume_id=volume_key,
-            section_id=section_key,
-            scene_id=scene_key,
-        )
+        role_id = stable_role_id(normalized_name=normalized_name)
         now = utc_now()
         with self._connection() as connection:
             cursor = connection.execute(
                 """
                 INSERT OR IGNORE INTO roles(
-                    role_id, display_name, normalized_name, scope_kind,
-                    volume_id, section_id, scene_id, origin, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)
+                    role_id, display_name, normalized_name, origin,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, 'manual', ?, ?)
                 """,
                 (
                     role_id,
                     display_name,
                     normalized_name,
-                    scope,
-                    volume_key,
-                    section_key,
-                    scene_key,
                     now,
                     now,
                 ),
             )
             created = bool(cursor.rowcount)
             row = connection.execute(
-                self._role_select_sql() + " WHERE r.role_id = ?", (role_id,)
+                self._role_select_sql() + " WHERE r.normalized_name = ?",
+                (normalized_name,),
             ).fetchone()
         if row is None:  # pragma: no cover - defensive after insert/select
             raise AnnotationError(f"failed to create role: {role_id}")
@@ -1901,6 +2040,7 @@ class AnnotationLibrary:
         scene_id: str | None = None,
         query: str = "",
     ) -> list[dict[str, Any]]:
+        del volume_id, section_id, scene_id
         with self._connection() as connection:
             role_rows = self._fetch_role_rows(connection)
             cast_labels = self._fetch_cast_role_labels(connection)
@@ -1910,92 +2050,19 @@ class AnnotationLibrary:
                     "SELECT normalized_key FROM pinned_roles ORDER BY sort_order, normalized_key"
                 ).fetchall()
             ]
-            context_section_title = None
-            display_number = None
-            if volume_id:
-                volume_row = connection.execute(
-                    "SELECT display_number FROM volumes WHERE volume_id = ?",
-                    (volume_id,),
-                ).fetchone()
-                if volume_row is not None:
-                    display_number = volume_row["display_number"]
-            if volume_id and section_id:
-                section_row = connection.execute(
-                    """
-                    SELECT s.title
-                    FROM sections s
-                    JOIN text_revisions tr
-                      ON tr.volume_id = s.volume_id
-                     AND tr.text_revision = s.text_revision
-                     AND tr.is_current = 1
-                    WHERE s.volume_id = ? AND s.section_id = ?
-                    LIMIT 1
-                    """,
-                    (volume_id, section_id),
-                ).fetchone()
-                if section_row is not None:
-                    context_section_title = section_row["title"]
 
         query_key = normalize_label(query)
         if query_key:
             role_rows = [
                 row for row in role_rows if query_key in row["normalized_name"]
             ]
-        role_rows = self._sort_roles(
-            role_rows,
-            query=query,
-            volume_id=volume_id,
-            section_id=section_id,
-            scene_id=scene_id,
-        )
+        role_rows = self._sort_roles(role_rows, query=query)
         saved_views = [self._role_view(row) for row in role_rows]
-        context_keys = {
-            role["normalized_name"]
-            for role in saved_views
-            if (volume_id and role["volume_id"] == volume_id)
-            and (
-                role["scope_kind"] == "story"
-                and role["section_id"] == (section_id or "")
-                or role["scope_kind"] == "scene"
-                and role["section_id"] == (section_id or "")
-                and role["scene_id"] == (scene_id or "")
-            )
-        }
-        context_scope_label = "весь сборник"
-        if volume_id and section_id:
-            parts: list[str] = []
-            parts.append(f"том {display_number}" if display_number is not None else volume_id)
-            section_part = section_id
-            if context_section_title:
-                section_part += f" ({context_section_title})"
-            parts.append(section_part)
-            context_scope_label = " · ".join(parts)
-        if scene_id:
-            context_scope_label += f" · сцена {scene_id}"
+        saved_keys = {role["normalized_name"] for role in saved_views}
 
         pinned_order = {
             role_key: index for index, role_key in enumerate(pinned_keys)
         }
-
-        def saved_relevance(role: dict[str, Any]) -> int:
-            same_volume = bool(volume_id and role["volume_id"] == volume_id)
-            same_section = bool(
-                same_volume and section_id and role["section_id"] == section_id
-            )
-            if (
-                role["scope_kind"] == "scene"
-                and same_section
-                and scene_id
-                and role["scene_id"] == scene_id
-            ):
-                return 0
-            if role["scope_kind"] == "story" and same_section:
-                return 0
-            if role["scope_kind"] == "collection":
-                return 2
-            if role["scope_kind"] == "scene" and same_section:
-                return 3
-            return 4
 
         options: list[dict[str, Any]] = []
         for role in saved_views:
@@ -2005,15 +2072,12 @@ class AnnotationLibrary:
                     "role_id": role["role_id"],
                     "name": role["name"],
                     "normalized_name": role["normalized_name"],
-                    "scope_kind": role["scope_kind"],
-                    "scope_label": role["scope_label"],
                     "origin": role["origin"],
                     "candidate_count": None,
-                    "_relevance": saved_relevance(role),
                 }
             )
         for label in cast_labels:
-            if label["normalized_key"] in context_keys:
+            if label["normalized_key"] in saved_keys:
                 continue
             if query_key and query_key not in label["normalized_key"]:
                 continue
@@ -2023,11 +2087,8 @@ class AnnotationLibrary:
                     "role_id": "",
                     "name": label["name"],
                     "normalized_name": label["normalized_key"],
-                    "scope_kind": "story" if volume_id and section_id else "collection",
-                    "scope_label": context_scope_label,
                     "origin": "cast",
                     "candidate_count": label["candidate_count"],
-                    "_relevance": 1,
                 }
             )
         pinned_options = [
@@ -2043,16 +2104,17 @@ class AnnotationLibrary:
         pinned_options.sort(
             key=lambda option: (
                 pinned_order[option["normalized_name"]],
-                option["_relevance"],
                 option["name"].casefold(),
                 option["value"],
             )
+        )
+        rest_options.sort(
+            key=lambda option: (option["name"].casefold(), option["value"])
         )
         ordered_options = pinned_options + rest_options
         for option in ordered_options:
             option["pinned"] = option["normalized_name"] in pinned_order
             option["pin_order"] = pinned_order.get(option["normalized_name"])
-            option.pop("_relevance", None)
         return ordered_options
 
     @staticmethod
@@ -3952,6 +4014,10 @@ class AnnotationLibrary:
                 rv.segments_json AS review_segments_json,
                 rv.start_trimmed AS review_start_trimmed,
                 rv.end_trimmed AS review_end_trimmed,
+                rv.role_id AS review_role_id,
+                rv.actor_id AS review_actor_id,
+                rv.cast_credit_id AS review_cast_credit_id,
+                rv.quality_flags_json AS review_quality_flags_json,
                 sk.skipped_at AS skipped_at,
                 rv.updated_at AS review_updated_at
             FROM clips c
@@ -4031,6 +4097,248 @@ class AnnotationLibrary:
         if end is None:
             end = row.get("proposal_end_trimmed", 0)
         return bool(start), bool(end)
+
+    def _effective_segments(self, row: dict[str, Any]) -> list[dict[str, Any]]:
+        """Use saved intervals for reviewed clips and proposed intervals otherwise."""
+        if row.get("review_revision") is not None:
+            return self._segment_list(row.get("review_segments_json"))
+        return self._segment_list(row.get("proposal_segments_json"))
+
+    def _queue_metrics(self, row: dict[str, Any]) -> dict[str, Any]:
+        reviewed = row.get("review_revision") is not None
+        segments = self._effective_segments(row)
+        durations: list[float] = []
+        source_audio_ids: list[str] = []
+        for segment in segments:
+            if not isinstance(segment, dict):
+                continue
+            source_id = segment.get("source_audio_id")
+            if (
+                isinstance(source_id, str)
+                and source_id
+                and source_id not in source_audio_ids
+            ):
+                source_audio_ids.append(source_id)
+            try:
+                start = float(segment.get("start_sec"))
+                end = float(segment.get("end_sec"))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(start) and math.isfinite(end) and end > start:
+                durations.append(end - start)
+
+        quality_flags: list[str] = []
+        if reviewed and row.get("review_quality_flags_json"):
+            try:
+                raw_flags = json.loads(row["review_quality_flags_json"])
+            except (TypeError, json.JSONDecodeError):
+                raw_flags = []
+            if isinstance(raw_flags, list):
+                quality_flags = [str(flag) for flag in raw_flags if str(flag).strip()]
+
+        actor_id = str(row.get("review_actor_id") or "") if reviewed else ""
+        role_id = str(row.get("review_role_id") or "") if reviewed else ""
+        if actor_id and role_id:
+            label_completeness = "both_present"
+        elif not actor_id and not role_id:
+            label_completeness = "both_missing"
+        elif not actor_id:
+            label_completeness = "missing_actor"
+        else:
+            label_completeness = "missing_role"
+        start_trimmed, end_trimmed = self._effective_trim_flags(row)
+        return {
+            "reviewed": reviewed,
+            "duration_seconds": math.fsum(durations),
+            "source_audio_ids": tuple(source_audio_ids),
+            "actor_id": actor_id,
+            "role_id": role_id,
+            "quality_flags": quality_flags,
+            "label_completeness": label_completeness,
+            "start_trimmed": start_trimmed,
+            "end_trimmed": end_trimmed,
+            "cross_file": len(source_audio_ids) > 1,
+        }
+
+    @staticmethod
+    def _matches_queue_filters(
+        row: dict[str, Any],
+        metrics: dict[str, Any],
+        filters: QueueFilters,
+        *,
+        target_kind: str | None = None,
+    ) -> bool:
+        story_volume_id, story_section_id = filters.story_parts()
+        if target_kind is not None and row["target_kind"] != target_kind:
+            return False
+        if filters.volume_id and row["volume_id"] != filters.volume_id:
+            return False
+        if story_volume_id and (
+            row["volume_id"] != story_volume_id
+            or row["section_id"] != story_section_id
+        ):
+            return False
+        if filters.recording_id and row["recording_id"] != filters.recording_id:
+            return False
+        if (
+            filters.source_audio_id
+            and filters.source_audio_id not in metrics["source_audio_ids"]
+        ):
+            return False
+        if (
+            filters.duration_min is not None
+            and metrics["duration_seconds"] < filters.duration_min
+        ):
+            return False
+        if (
+            filters.duration_max is not None
+            and metrics["duration_seconds"] > filters.duration_max
+        ):
+            return False
+        if filters.actor_id and (
+            not metrics["reviewed"] or metrics["actor_id"] != filters.actor_id
+        ):
+            return False
+        if filters.role_id and (
+            not metrics["reviewed"] or metrics["role_id"] != filters.role_id
+        ):
+            return False
+        if filters.review_state == "reviewed" and not metrics["reviewed"]:
+            return False
+        if filters.review_state == "unreviewed" and metrics["reviewed"]:
+            return False
+        if filters.label_completeness:
+            actor_present = bool(metrics["actor_id"])
+            role_present = bool(metrics["role_id"])
+            if filters.label_completeness == "both_present" and not (
+                actor_present and role_present
+            ):
+                return False
+            if filters.label_completeness == "missing_actor" and actor_present:
+                return False
+            if filters.label_completeness == "missing_role" and role_present:
+                return False
+            if filters.label_completeness == "both_missing" and (
+                actor_present or role_present
+            ):
+                return False
+        if filters.quality_flag and (
+            not metrics["reviewed"]
+            or filters.quality_flag not in metrics["quality_flags"]
+        ):
+            return False
+        if (
+            filters.start_trimmed is not None
+            and metrics["start_trimmed"] != filters.start_trimmed
+        ):
+            return False
+        if (
+            filters.end_trimmed is not None
+            and metrics["end_trimmed"] != filters.end_trimmed
+        ):
+            return False
+        if (
+            filters.cross_file is not None
+            and metrics["cross_file"] != filters.cross_file
+        ):
+            return False
+        return True
+
+    def queue_filter_options(self) -> dict[str, Any]:
+        """Return directories and stable IDs backing the queue filter controls."""
+        with self._connection() as connection:
+            volumes = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT volume_id, display_number, title FROM volumes "
+                    "ORDER BY display_number, volume_id"
+                ).fetchall()
+            ]
+            sections = self._section_rows(connection, current_only=True)
+            recordings = [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT
+                        r.recording_id,
+                        r.volume_id,
+                        r.title,
+                        v.display_number AS volume_number,
+                        v.title AS volume_title
+                    FROM recordings r
+                    JOIN volumes v ON v.volume_id = r.volume_id
+                    ORDER BY v.display_number, r.recording_id
+                    """
+                ).fetchall()
+            ]
+            audio_rows = [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT
+                        a.source_audio_id,
+                        a.file_name,
+                        a.reference_path,
+                        a.availability,
+                        (
+                            SELECT GROUP_CONCAT(DISTINCT rp.recording_id)
+                            FROM recording_parts rp
+                            WHERE rp.source_audio_id = a.source_audio_id
+                        ) AS recording_ids
+                    FROM audio_sources a
+                    ORDER BY a.file_name, a.source_audio_id
+                    """
+                ).fetchall()
+            ]
+            review_rows = connection.execute(
+                "SELECT quality_flags_json FROM reviews"
+            ).fetchall()
+
+        audio_sources: list[dict[str, Any]] = []
+        for row in audio_rows:
+            recording_ids = sorted(
+                {
+                    item.strip()
+                    for item in str(row.get("recording_ids") or "").split(",")
+                    if item.strip()
+                }
+            )
+            row["recording_ids"] = recording_ids
+            audio_sources.append(row)
+
+        known_flags = {value for value, _ in QUALITY_FLAG_CATALOG}
+        custom_flags: list[str] = []
+        for row in review_rows:
+            raw = row["quality_flags_json"]
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(parsed, list):
+                continue
+            for item in parsed:
+                flag = str(item).strip()
+                if flag and flag not in known_flags and flag not in custom_flags:
+                    custom_flags.append(flag)
+
+        quality_flags = [
+            {"value": value, "label": label}
+            for value, label in QUALITY_FLAG_CATALOG
+        ]
+        quality_flags.extend(
+            {"value": flag, "label": flag} for flag in sorted(custom_flags)
+        )
+        return {
+            "volumes": volumes,
+            "sections": sections,
+            "recordings": recordings,
+            "audio_sources": audio_sources,
+            "actors": self.list_actors(limit=None),
+            "roles": self.list_roles(limit=None),
+            "quality_flags": quality_flags,
+        }
 
     @staticmethod
     def _part_duration(part: dict[str, Any]) -> float | None:
@@ -4150,7 +4458,9 @@ class AnnotationLibrary:
         clip_id: str,
         *,
         target_kind: str | None = None,
+        filters: QueueFilters | None = None,
     ) -> dict[str, Any]:
+        filters = filters or QueueFilters()
         matching_row = next(
             (row for row in all_rows if row["clip_id"] == clip_id),
             None,
@@ -4161,14 +4471,22 @@ class AnnotationLibrary:
             and self._is_active(matching_row)
         )
         skipped = bool(matching_row and matching_row.get("skipped_at"))
-        active_rows = [
-            row
-            for row in all_rows
-            if row["text_is_current"]
-            and self._is_active(row)
-            and not row.get("skipped_at")
-            and (target_kind is None or row["target_kind"] == target_kind)
-        ]
+        active_rows: list[dict[str, Any]] = []
+        for row in all_rows:
+            if not (
+                row["text_is_current"]
+                and self._is_active(row)
+                and not row.get("skipped_at")
+            ):
+                continue
+            metrics = self._queue_metrics(row)
+            if self._matches_queue_filters(
+                row,
+                metrics,
+                filters,
+                target_kind=target_kind,
+            ):
+                active_rows.append(row)
         active_index = next(
             (
                 index
@@ -4207,14 +4525,18 @@ class AnnotationLibrary:
                 else None
             ),
             "first_unreviewed_clip_id": first_unreviewed,
+            "active_filters": filters.active_count,
         }
 
     def _row_to_queue_item(
         self,
         row: dict[str, Any],
         queue_position: int | None,
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        metrics = metrics or self._queue_metrics(row)
         segments = self._segment_list(row["proposal_segments_json"])
+        effective_segments = self._effective_segments(row)
         raw_segments = self._segment_list(row["proposal_raw_segments_json"])
         raw_audio_files = [
             str(segment.get("audio_file", ""))
@@ -4260,11 +4582,18 @@ class AnnotationLibrary:
             "proposal_status": row["proposal_status"],
             "proposal_reason": row["proposal_reason"],
             "segments": segments,
+            "effective_segments": effective_segments,
             "audio_files": raw_audio_files,
             "segment_count": len(segments),
+            "source_audio_ids": list(metrics["source_audio_ids"]),
+            "duration_seconds": metrics["duration_seconds"],
             "start_trimmed": start_trimmed,
             "end_trimmed": end_trimmed,
-            "cross_file": len(segments) > 1,
+            "cross_file": metrics["cross_file"],
+            "actor_id": metrics["actor_id"],
+            "role_id": metrics["role_id"],
+            "quality_flags": list(metrics["quality_flags"]),
+            "label_completeness": metrics["label_completeness"],
             "reviewed": reviewed,
             "review_status": row["review_status"] or "unreviewed",
             "review_revision": row["review_revision"],
@@ -4280,9 +4609,22 @@ class AnnotationLibrary:
         self,
         *,
         scope: str = "active",
-        volume_id: str | None = None,
-        recording_id: str | None = None,
+        volume_id: Any = None,
+        recording_id: Any = None,
         target_kind: str | None = None,
+        story_id: Any = None,
+        source_audio_id: Any = None,
+        duration_min: Any = None,
+        duration_max: Any = None,
+        actor_id: Any = None,
+        role_id: Any = None,
+        review_state: Any = None,
+        label_completeness: Any = None,
+        quality_flag: Any = None,
+        start_trimmed: Any = None,
+        end_trimmed: Any = None,
+        cross_file: Any = None,
+        filters: QueueFilters | None = None,
         limit: int | None = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -4294,16 +4636,42 @@ class AnnotationLibrary:
             raise AnnotationError("limit must be between 1 and 1000")
         if offset < 0:
             raise AnnotationError("offset must be non-negative")
-        if volume_id is not None:
-            volume_id = validate_identifier(volume_id, "volume_id")
-        if recording_id is not None:
-            recording_id = validate_identifier(recording_id, "recording_id")
+        if filters is None:
+            filters = normalize_queue_filters(
+                volume_id=volume_id,
+                story_id=story_id,
+                recording_id=recording_id,
+                source_audio_id=source_audio_id,
+                duration_min=duration_min,
+                duration_max=duration_max,
+                actor_id=actor_id,
+                role_id=role_id,
+                review_state=review_state,
+                label_completeness=label_completeness,
+                quality_flag=quality_flag,
+                start_trimmed=start_trimmed,
+                end_trimmed=end_trimmed,
+                cross_file=cross_file,
+            )
+        elif not isinstance(filters, QueueFilters):
+            raise AnnotationError("filters must be QueueFilters")
 
         with self._connection() as connection:
             all_rows = self._fetch_clip_rows(connection)
+        matched_rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for row in all_rows:
+            metrics = self._queue_metrics(row)
+            if self._matches_queue_filters(
+                row,
+                metrics,
+                filters,
+                target_kind=target_kind,
+            ):
+                matched_rows.append((row, metrics))
+
         position_by_clip: dict[str, int] = {}
         active_counter = 0
-        for row in all_rows:
+        for row, _metrics in matched_rows:
             if (
                 row["text_is_current"]
                 and self._is_active(row)
@@ -4316,20 +4684,18 @@ class AnnotationLibrary:
         active_total_after_filters = 0
         active_reviewed_after_filters = 0
         skipped_total_after_filters = 0
-        for row in all_rows:
-            if volume_id is not None and row["volume_id"] != volume_id:
-                continue
-            if recording_id is not None and row["recording_id"] != recording_id:
-                continue
-            if target_kind is not None and row["target_kind"] != target_kind:
-                continue
+        for row, metrics in matched_rows:
             alignment_active = bool(
                 row["text_is_current"] and self._is_active(row)
             )
             skipped = bool(row.get("skipped_at"))
             active = alignment_active and not skipped
             reviewed = row["review_revision"] is not None
-            item = self._row_to_queue_item(row, position_by_clip.get(row["clip_id"]))
+            item = self._row_to_queue_item(
+                row,
+                position_by_clip.get(row["clip_id"]),
+                metrics,
+            )
             if skipped:
                 skipped_total_after_filters += 1
             if active:
@@ -4362,6 +4728,7 @@ class AnnotationLibrary:
             "reviewed_total": active_reviewed_after_filters,
             "unreviewed_total": active_total_after_filters - active_reviewed_after_filters,
             "skipped_total": skipped_total_after_filters,
+            "active_filters": filters.active_count,
             "items": page_items,
         }
 
@@ -4453,8 +4820,14 @@ class AnnotationLibrary:
         connection: sqlite3.Connection,
         clip_row: dict[str, Any],
         review: dict[str, Any] | None,
+        *,
+        selected_role_id_override: str | None = None,
     ) -> dict[str, Any]:
-        selected_role_id = str(review.get("role_id") or "") if review else ""
+        selected_role_id = (
+            selected_role_id_override
+            if selected_role_id_override is not None
+            else (str(review.get("role_id") or "") if review else "")
+        )
         selected_scene_id = str(review.get("scene_id") or "") if review else ""
         role_options = self.role_picker_options(
             volume_id=clip_row["volume_id"],
@@ -4514,14 +4887,58 @@ class AnnotationLibrary:
             ],
         }
 
+    def _previous_paragraph_label_defaults(
+        self,
+        all_rows: list[dict[str, Any]],
+        clip_row: dict[str, Any],
+        review: dict[str, Any] | None,
+    ) -> dict[str, str]:
+        """Carry verified labels from the preceding non-speech paragraph."""
+        if review is not None or clip_row["target_kind"] == "direct_speech":
+            return {}
+        current_index = next(
+            (
+                index
+                for index, row in enumerate(all_rows)
+                if row["clip_id"] == clip_row["clip_id"]
+            ),
+            None,
+        )
+        if current_index is None:
+            return {}
+        for row in reversed(all_rows[:current_index]):
+            if (
+                row["volume_id"] != clip_row["volume_id"]
+                or row["recording_id"] != clip_row["recording_id"]
+                or row["section_id"] != clip_row["section_id"]
+                or row["target_kind"] == "direct_speech"
+            ):
+                continue
+            if row["review_revision"] is None:
+                return {}
+            actor_id = str(row.get("review_actor_id") or "").strip()
+            role_id = str(row.get("review_role_id") or "").strip()
+            if not actor_id and not role_id:
+                return {}
+            return {
+                "actor_id": actor_id,
+                "role_id": role_id,
+                "cast_credit_id": str(row.get("review_cast_credit_id") or "").strip(),
+                "source_clip_id": str(row["clip_id"]),
+            }
+        return {}
+
     def get_clip(
         self,
         clip_id: str,
         *,
         target_kind: str | None = None,
+        queue_filters: QueueFilters | None = None,
     ) -> dict[str, Any]:
         if target_kind is not None and target_kind not in ("paragraph", "direct_speech"):
             raise AnnotationError("target_kind must be paragraph or direct_speech")
+        if queue_filters is not None and not isinstance(queue_filters, QueueFilters):
+            raise AnnotationError("queue_filters must be QueueFilters")
         with self._connection() as connection:
             row = connection.execute(
                 self._clip_join_sql() + " WHERE c.clip_id = ?", (clip_id,)
@@ -4532,7 +4949,10 @@ class AnnotationLibrary:
 
             all_clip_rows = self._fetch_clip_rows(connection)
             queue_context = self._queue_context(
-                all_clip_rows, clip_id, target_kind=target_kind
+                all_clip_rows,
+                clip_id,
+                target_kind=target_kind,
+                filters=queue_filters,
             )
 
             current_proposal = self._proposal_view(connection, self._get_proposal_row(
@@ -4687,7 +5107,21 @@ class AnnotationLibrary:
                 self._proposal_view(connection, dict(item)) for item in history_rows
             ]
 
-            label_options = self._label_options(connection, clip_row, review)
+            label_defaults = self._previous_paragraph_label_defaults(
+                all_clip_rows,
+                clip_row,
+                review,
+            )
+            label_options = self._label_options(
+                connection,
+                clip_row,
+                review,
+                selected_role_id_override=(
+                    str(label_defaults.get("role_id") or "")
+                    if review is None and label_defaults
+                    else None
+                ),
+            )
 
             active = bool(queue_context["eligible"])
             return {
@@ -4742,6 +5176,7 @@ class AnnotationLibrary:
                 "proposal_history": history,
                 "queue": queue_context,
                 "label_options": label_options,
+                "label_defaults": label_defaults,
             }
 
     def review_resume(
@@ -4750,6 +5185,7 @@ class AnnotationLibrary:
         volume_id: str | None = None,
         recording_id: str | None = None,
         target_kind: str | None = None,
+        queue_filters: QueueFilters | None = None,
     ) -> dict[str, Any]:
         """Return the first unreviewed active item, falling back to the first active item."""
         queue = self.list_queue(
@@ -4757,6 +5193,7 @@ class AnnotationLibrary:
             volume_id=volume_id,
             recording_id=recording_id,
             target_kind=target_kind,
+            filters=queue_filters,
             limit=None,
         )
         items = queue["items"]
@@ -4782,32 +5219,47 @@ class AnnotationLibrary:
         volume_id: str | None = None,
         recording_id: str | None = None,
         target_kind: str | None = None,
+        queue_filters: QueueFilters | None = None,
     ) -> str | None:
-        """Return the next active unreviewed clip after a clip, wrapping once."""
-        queue = self.list_queue(
-            scope="active",
-            volume_id=volume_id,
-            recording_id=recording_id,
-            target_kind=target_kind,
-            limit=None,
-        )
-        items = queue["items"]
-        current_index = next(
-            (
-                index
-                for index, item in enumerate(items)
-                if item["clip_id"] == after_clip_id
-            ),
-            None,
-        )
-        if current_index is None:
-            ordered = items
+        """Return the next active unreviewed clip after a clip in reading order."""
+        if target_kind is not None and target_kind not in ("paragraph", "direct_speech"):
+            raise AnnotationError("target_kind must be paragraph or direct_speech")
+        if queue_filters is None:
+            filters = normalize_queue_filters(
+                volume_id=volume_id,
+                recording_id=recording_id,
+            )
+        elif isinstance(queue_filters, QueueFilters):
+            filters = queue_filters
         else:
-            ordered = items[current_index + 1 :] + items[: current_index + 1]
-        return next(
-            (item["clip_id"] for item in ordered if not item["reviewed"]),
+            raise AnnotationError("queue_filters must be QueueFilters")
+
+        with self._connection() as connection:
+            all_rows = self._fetch_clip_rows(connection)
+        current_row = next(
+            (row for row in all_rows if row["clip_id"] == after_clip_id),
             None,
         )
+        current_key = self._clip_sort_key(current_row) if current_row is not None else None
+        for row in all_rows:
+            if not (
+                row["text_is_current"]
+                and self._is_active(row)
+                and not row.get("skipped_at")
+                and row["review_revision"] is None
+            ):
+                continue
+            if current_key is not None and self._clip_sort_key(row) <= current_key:
+                continue
+            metrics = self._queue_metrics(row)
+            if self._matches_queue_filters(
+                row,
+                metrics,
+                filters,
+                target_kind=target_kind,
+            ):
+                return str(row["clip_id"])
+        return None
 
     def skip_clip(self, clip_id: str) -> dict[str, Any]:
         detail = self.get_clip(clip_id)
@@ -5337,15 +5789,32 @@ class AnnotationLibrary:
                 segments=requested_segments,
             )
             existing_data = dict(existing) if existing is not None else None
+            inherited = (
+                detail.get("label_defaults") or {}
+                if existing is None
+                and detail["clip"]["target_kind"] != "direct_speech"
+                else {}
+            )
+            default_actor_id = str(inherited.get("actor_id") or "")
+            default_role_id = str(inherited.get("role_id") or "")
+            default_cast_credit_id = str(inherited.get("cast_credit_id") or "")
             effective_role_id = (
                 requested_role_id
                 if requested_role_id is not None
-                else (existing_data["role_id"] if existing_data else "")
+                else (
+                    existing_data["role_id"]
+                    if existing_data
+                    else default_role_id
+                )
             )
             effective_actor_id = (
                 requested_actor_id
                 if requested_actor_id is not None
-                else (existing_data["actor_id"] if existing_data else "")
+                else (
+                    existing_data["actor_id"]
+                    if existing_data
+                    else default_actor_id
+                )
             )
             effective_role_evidence = (
                 requested_role_evidence
@@ -5355,7 +5824,17 @@ class AnnotationLibrary:
             effective_cast_credit_id = (
                 requested_cast_credit_id
                 if requested_cast_credit_id is not None
-                else (existing_data["cast_credit_id"] if existing_data else "")
+                else (
+                    existing_data["cast_credit_id"]
+                    if existing_data
+                    else (
+                        default_cast_credit_id
+                        if default_cast_credit_id
+                        and effective_actor_id == default_actor_id
+                        and effective_role_id == default_role_id
+                        else ""
+                    )
+                )
             )
             effective_scene_id = (
                 requested_scene_id

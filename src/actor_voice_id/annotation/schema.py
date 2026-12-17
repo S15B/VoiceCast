@@ -5,7 +5,13 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from .models import ANNOTATION_SCHEMA_ID, AnnotationError
+from .models import (
+    ANNOTATION_SCHEMA_ID,
+    AnnotationError,
+    normalize_label,
+    stable_role_id,
+    utc_now,
+)
 
 
 SCHEMA_VERSION = 1
@@ -317,11 +323,7 @@ CREATE TABLE IF NOT EXISTS actors (
 CREATE TABLE IF NOT EXISTS roles (
     role_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
-    normalized_name TEXT NOT NULL,
-    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('collection', 'story', 'scene')),
-    volume_id TEXT NOT NULL DEFAULT '',
-    section_id TEXT NOT NULL DEFAULT '',
-    scene_id TEXT NOT NULL DEFAULT '',
+    normalized_name TEXT NOT NULL UNIQUE,
     origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('cast', 'manual')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -386,10 +388,6 @@ CREATE INDEX IF NOT EXISTS idx_preparation_run_parts_run
     ON preparation_run_parts(run_id, position);
 CREATE INDEX IF NOT EXISTS idx_reviews_basis
     ON reviews(basis_proposal_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_identity
-    ON roles(normalized_name, scope_kind, volume_id, section_id, scene_id);
-CREATE INDEX IF NOT EXISTS idx_roles_scope
-    ON roles(scope_kind, volume_id, section_id, scene_id);
 CREATE INDEX IF NOT EXISTS idx_pinned_roles_order
     ON pinned_roles(sort_order, normalized_key);
 CREATE INDEX IF NOT EXISTS idx_cast_credits_role
@@ -411,11 +409,121 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     return connection
 
 
-def initialize(db_path: str | Path) -> None:
+def _migrate_roles_to_global(connection: sqlite3.Connection) -> dict[str, str]:
+    """Merge legacy section-scoped roles into one global role per normalized name."""
+    columns = {
+        row["name"]
+        for row in connection.execute("PRAGMA table_info(roles)").fetchall()
+    }
+    if "scope_kind" not in columns:
+        return {}
+
+    rows = [
+        dict(row)
+        for row in connection.execute(
+            "SELECT * FROM roles ORDER BY created_at, role_id"
+        ).fetchall()
+    ]
+    grouped: dict[str, list[dict[str, object]]] = {}
+    for row in rows:
+        normalized = str(
+            row.get("normalized_name")
+            or normalize_label(row.get("display_name") or "")
+        ).strip()
+        if normalized:
+            grouped.setdefault(normalized, []).append(row)
+
+    connection.execute("DROP TABLE IF EXISTS roles_global_migration")
+    connection.execute(
+        """
+        CREATE TABLE roles_global_migration (
+            role_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            normalized_name TEXT NOT NULL UNIQUE,
+            origin TEXT NOT NULL DEFAULT 'manual'
+                CHECK (origin IN ('cast', 'manual')),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    now = utc_now()
+    role_id_map: dict[str, str] = {}
+    for normalized, group in grouped.items():
+        target_role_id = stable_role_id(normalized_name=normalized)
+        old_role_ids = sorted(
+            {
+                str(row["role_id"])
+                for row in group
+                if row.get("role_id")
+            }
+        )
+        if old_role_ids:
+            placeholders = ",".join("?" for _ in old_role_ids)
+            connection.execute(
+                f"UPDATE reviews SET role_id = ? WHERE role_id IN ({placeholders})",
+                [target_role_id, *old_role_ids],
+            )
+            for old_role_id in old_role_ids:
+                if old_role_id != target_role_id:
+                    role_id_map[old_role_id] = target_role_id
+        representative = sorted(
+            group,
+            key=lambda row: (
+                str(row.get("created_at") or ""),
+                str(row.get("role_id") or ""),
+            ),
+        )[0]
+        display_name = str(
+            representative.get("display_name") or normalized
+        )
+        origin = (
+            "cast"
+            if any(str(row.get("origin") or "") == "cast" for row in group)
+            else "manual"
+        )
+        created_values = [
+            str(row["created_at"])
+            for row in group
+            if row.get("created_at")
+        ]
+        updated_values = [
+            str(row["updated_at"])
+            for row in group
+            if row.get("updated_at")
+        ]
+        connection.execute(
+            """
+            INSERT INTO roles_global_migration(
+                role_id, display_name, normalized_name, origin,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                target_role_id,
+                display_name,
+                normalized,
+                origin,
+                min(created_values) if created_values else now,
+                max(updated_values) if updated_values else now,
+            ),
+        )
+
+    connection.execute("DROP TABLE roles")
+    connection.execute("ALTER TABLE roles_global_migration RENAME TO roles")
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_global_name "
+        "ON roles(normalized_name)"
+    )
+    return role_id_map
+
+
+def initialize(db_path: str | Path) -> dict[str, str]:
     connection = connect(db_path)
     try:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA_SQL)
+        role_id_map = _migrate_roles_to_global(connection)
         review_columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(reviews)").fetchall()
@@ -455,5 +563,6 @@ def initialize(db_path: str | Path) -> None:
             (ANNOTATION_SCHEMA_ID,),
         )
         connection.commit()
+        return role_id_map
     finally:
         connection.close()

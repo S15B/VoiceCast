@@ -20,7 +20,6 @@ MAX_COLLECTION_VOLUMES = 6
 DEFAULT_WORKSPACE = Path("data/annotation")
 DEFAULT_MANIFESTS_DIR = Path("manifests")
 DEFAULT_CAST_CREDITS = Path("data/cast/cast_credits.csv")
-ROLE_SCOPE_KINDS = ("collection", "story", "scene")
 QUALITY_FLAG_CATALOG: tuple[tuple[str, str], ...] = (
     ("overlapping_speakers", "Несколько голосов / перекрытие"),
     ("music", "Музыка"),
@@ -180,15 +179,14 @@ def stable_actor_id(display_name: str) -> str:
 def stable_role_id(
     *,
     normalized_name: str,
-    scope_kind: str,
+    scope_kind: str | None = None,
     volume_id: str = "",
     section_id: str = "",
     scene_id: str = "",
 ) -> str:
-    payload = canonical_json(
-        [normalized_name, scope_kind, volume_id, section_id, scene_id]
-    )
-    return "role-" + sha256_text(payload)[:20]
+    """Return a global role ID; legacy scope arguments are intentionally ignored."""
+    del scope_kind, volume_id, section_id, scene_id
+    return "role-" + sha256_text(normalized_name)[:20]
 
 
 def stable_cast_snapshot_id(content_sha256: str) -> str:

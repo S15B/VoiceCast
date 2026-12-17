@@ -308,6 +308,8 @@ def run_transcription(
     if not (math.isfinite(conflict_tolerance_seconds) and conflict_tolerance_seconds > 0.0):
         raise ValueError("conflict_tolerance_seconds must be finite and positive")
     windows = plan_windows(start_seconds, end_seconds, window_seconds, overlap_seconds)
+    requested_start_seconds = start_seconds
+    requested_end_seconds = end_seconds
     effective_start_seconds = windows[0].start_seconds
     effective_end_seconds = windows[-1].end_seconds
 
@@ -355,8 +357,28 @@ def run_transcription(
                 f"start {start_seconds:.3f}s is beyond audio duration {usable:.3f}s"
             )
         if end_seconds > usable + DURATION_TOLERANCE_SECONDS:
-            raise ValueError(
-                f"end {end_seconds:.3f}s exceeds audio duration {usable:.3f}s"
+            if usable <= start_seconds:
+                raise ValueError(
+                    f"start {start_seconds:.3f}s is beyond audio duration {usable:.3f}s"
+                )
+            end_seconds = usable
+            windows = plan_windows(
+                start_seconds,
+                end_seconds,
+                window_seconds,
+                overlap_seconds,
+            )
+            effective_start_seconds = windows[0].start_seconds
+            effective_end_seconds = windows[-1].end_seconds
+            report(
+                phase="planned",
+                window_seconds=window_seconds,
+                overlap_seconds=overlap_seconds,
+                windows_total=len(windows),
+                start_sec=effective_start_seconds,
+                end_sec=effective_end_seconds,
+                windows_completed=0,
+                clamped_end_sec=usable,
             )
 
     t = time.perf_counter()
@@ -647,8 +669,8 @@ def run_transcription(
             "probe": asdict(probe),
         },
         "selection": {
-            "requested_start_seconds": start_seconds,
-            "requested_end_seconds": end_seconds,
+            "requested_start_seconds": requested_start_seconds,
+            "requested_end_seconds": requested_end_seconds,
             "effective_start_seconds": windows[0].start_seconds,
             "effective_end_seconds": windows[-1].end_seconds,
             "duration_seconds": selected_duration,

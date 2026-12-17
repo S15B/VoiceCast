@@ -76,6 +76,7 @@ class TranscribeTests(unittest.TestCase):
         resolved_revision: str = "e" * 40,
         package_map: dict[str, str | None] | None = None,
         raw_offset_seconds: float = 0.5,
+        usable_duration_seconds: float = 600.0,
     ) -> RuntimeHooks:
         model_dir = root / "model"
         model_dir.mkdir(parents=True, exist_ok=True)
@@ -85,7 +86,15 @@ class TranscribeTests(unittest.TestCase):
 
         def probe(path: Path) -> SourceProbe:
             return SourceProbe(
-                "mp3", 44100, 2, "stereo", "1/14112000", 0.0, 0.0, 600.0, 600.0
+                "mp3",
+                44100,
+                2,
+                "stereo",
+                "1/14112000",
+                0.0,
+                0.0,
+                usable_duration_seconds,
+                usable_duration_seconds,
             )
 
         def resolve(
@@ -443,6 +452,50 @@ class TranscribeTests(unittest.TestCase):
                 str(path.relative_to(package_root)) for path in package_root.rglob("*")
             )
             self.assertEqual(package_files_after, package_files_before)
+
+    def test_requested_end_is_clamped_to_probed_usable_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path = root / "sample.mp3"
+            source_path.write_bytes(b"synthetic-byte-source")
+            calls: dict[str, int] = {}
+            runtime = self._make_runtime(
+                root,
+                calls,
+                raw_offset_seconds=0.0,
+                usable_duration_seconds=3.0,
+            )
+            output_path = root / "out.json"
+            events: list[dict[str, object]] = []
+            result = run_transcription(
+                source_path,
+                0.0,
+                30.0,
+                model_selector="base",
+                model_cache_dir=root / "models",
+                model_dir=root / "model",
+                cache_dir=root / "cache",
+                output_path=output_path,
+                cpu_threads=2,
+                window_seconds=30.0,
+                overlap_seconds=5.0,
+                runtime=runtime,
+                progress_callback=events.append,
+            )
+
+            self.assertEqual(result["windows"], 1)
+            self.assertEqual(result["interval_seconds"], [0.0, 3.0])
+            self.assertEqual(calls, {"load": 1, "decode": 1, "transcribe": 1})
+            document = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(document["selection"]["requested_end_seconds"], 30.0)
+            self.assertEqual(document["selection"]["effective_end_seconds"], 3.0)
+            self.assertTrue(
+                any(
+                    event.get("phase") == "planned"
+                    and event.get("clamped_end_sec") == 3.0
+                    for event in events
+                )
+            )
 
     def test_end_to_end_fake_runtime_and_cache_hit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

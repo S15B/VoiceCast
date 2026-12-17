@@ -1,6 +1,11 @@
 """Local annotation library, review persistence, and browser application."""
 
-from .library import AnnotationLibrary
+from .library import (
+    LABEL_COMPLETENESS_FILTERS,
+    AnnotationLibrary,
+    QueueFilters,
+    normalize_queue_filters,
+)
 from .models import (
     ANNOTATION_SCHEMA_ID,
     DEFAULT_CAST_CREDITS,
@@ -31,6 +36,7 @@ __all__ = [
     "DEFAULT_CAST_CREDITS",
     "DEFAULT_MANIFESTS_DIR",
     "DEFAULT_WORKSPACE",
+    "LABEL_COMPLETENESS_FILTERS",
     "MAX_COLLECTION_VOLUMES",
     "PREPARATION_RUN_SCHEMA_VERSION",
     "QUALITY_FLAG_CATALOG",
@@ -43,10 +49,12 @@ __all__ = [
     "AnnotationApplication",
     "AnnotationServer",
     "PreparationPipeline",
+    "QueueFilters",
     "WebResponse",
     "build_preparation_summary",
     "create_server",
     "normalize_preparation_settings",
+    "normalize_queue_filters",
     "save_review_manifest_records",
     "save_source_catalog_records",
     "serve",

@@ -18,7 +18,13 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 from ..artifacts import write_json
-from .library import AnnotationLibrary
+from .library import (
+    LABEL_COMPLETENESS_FILTERS,
+    REVIEW_STATE_FILTERS,
+    AnnotationLibrary,
+    QueueFilters,
+    normalize_queue_filters,
+)
 from .models import (
     AnnotationError,
     AnnotationImportError,
@@ -285,6 +291,32 @@ mark { background: #ffe28a; color: inherit; padding: 0.02em 0.1em; border-radius
 .meta-flags label { display: inline-flex; gap: 0.4rem; align-items: center; font-weight: 600; }
 .filters { display: flex; gap: 0.75rem; align-items: end; flex-wrap: wrap; }
 .filters .field { min-width: 180px; }
+.queue-filters { padding: 0.7rem 0.8rem; margin: 0.65rem 0; }
+.queue-filters .queue-filter-top { display: flex; gap: 0.5rem; align-items: end; flex-wrap: wrap; }
+.queue-filters .queue-filter-top .field { min-width: 190px; gap: 0.15rem; }
+.queue-filters .queue-filter-top label { font-size: 0.82rem; }
+.queue-filters input[type=text], .queue-filters input[type=number], .queue-filters select { padding: 0.32rem 0.44rem; border-radius: 5px; font-size: 0.82rem; }
+.queue-match-count { font-size: 1.05rem; margin: 0.65rem 0; }
+.advanced-filters { margin-top: 0.55rem; border-top: 1px solid var(--line); padding-top: 0.55rem; }
+.advanced-filters > summary { list-style: none; display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.3rem 0.55rem; font-size: 0.86rem; user-select: none; }
+.advanced-filters > summary::-webkit-details-marker { display: none; }
+.advanced-filters > summary::before { content: "▸"; font-weight: 800; }
+.advanced-filters[open] > summary::before { content: "▾"; }
+.advanced-filters > summary .badge { font-size: 0.7rem; padding: 0.08rem 0.4rem; margin: 0; }
+.advanced-filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 0.45rem; margin-top: 0.55rem; align-items: start; }
+.filter-group { border: 1px solid var(--line); border-radius: 7px; padding: 0.4rem 0.5rem 0.45rem; margin: 0; background: #fff; display: grid; gap: 0.3rem; min-width: 0; min-inline-size: 0; align-content: start; }
+.filter-group legend { font-weight: 700; font-size: 0.78rem; padding: 0 0.25rem; line-height: 1.15; }
+.filter-group .field { min-width: 0; }
+.filter-group .field { gap: 0.1rem; }
+.filter-group .field > label { font-size: 0.73rem; line-height: 1.15; font-weight: 650; color: var(--muted); }
+.filter-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.35rem; }
+.filter-actions { display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap; margin-top: 0.5rem; }
+.filter-actions button, .filter-actions .button { padding: 0.38rem 0.68rem; font-size: 0.86rem; }
+.queue-filters .combobox-control { gap: 0.2rem; }
+.queue-filters .combobox-input { padding: 0.3rem 0.4rem; font-size: 0.8rem; }
+.queue-filters .combobox-toggle { padding: 0.22rem 0.34rem; min-width: 1.6rem; font-size: 0.78rem; }
+.queue-filters .picker-hint { font-size: 0.69rem; line-height: 1.22; margin: 0; }
+.queue-search-field .picker-hint { min-height: 0.8rem; }
 #review-player { width: 100%; margin-top: 0.6rem; }
 .playback-plan { margin: 0.6rem 0 0; padding-left: 1.2rem; }
 .playback-plan li { margin: 0.2rem 0; }
@@ -658,12 +690,11 @@ def _render_cast(
             "<tr>"
             f"<td>{_esc(role['display_name'])}"
             f"<div class=\"muted mono\">{_esc(role['role_id'])}</div></td>"
-            f"<td>{_esc(role['scope_kind'])} · {_esc(role['scope_label'])}</td>"
             f"<td>{_esc(role['origin'])}</td>"
             "</tr>"
         )
     roles_table = (
-        "<table><thead><tr><th>Роль</th><th>Область</th><th>Источник</th></tr></thead><tbody>"
+        "<table><thead><tr><th>Роль</th><th>Источник</th></tr></thead><tbody>"
         + "".join(role_rows)
         + "</tbody></table>"
         if role_rows
@@ -1612,49 +1643,731 @@ def _segment_summary(item: dict[str, Any]) -> str:
     return "<br>".join(_esc(part) for part in parts)
 
 
+_QUEUE_SCOPES = ("active", "skipped", "retained", "changed", "reviewed", "all")
+_QUEUE_FILTER_KEYS = (
+    "volume_id",
+    "story_id",
+    "recording_id",
+    "source_audio_id",
+    "duration_min",
+    "duration_max",
+    "actor_id",
+    "role_id",
+    "review_state",
+    "label_completeness",
+    "quality_flag",
+    "start_trimmed",
+    "end_trimmed",
+    "cross_file",
+)
+
+
+@dataclass(frozen=True)
+class _QueueViewState:
+    scope: str = "active"
+    target_kind: str | None = None
+    filters: QueueFilters = field(default_factory=QueueFilters)
+    limit: int = 50
+    duration_min_raw: str = ""
+    duration_max_raw: str = ""
+    advanced_open: bool = False
+
+    def query_params(
+        self,
+        *,
+        include_scope: bool = False,
+        include_limit: bool = False,
+        include_offset: int | None = None,
+        include_advanced: bool = False,
+    ) -> dict[str, str]:
+        params: dict[str, str] = {}
+        if include_scope:
+            params["scope"] = self.scope
+        if self.target_kind:
+            params["target_kind"] = self.target_kind
+        if include_advanced and self.advanced_open:
+            params["advanced"] = "1"
+        params.update(self.filters.as_query_params())
+        if include_limit:
+            params["limit"] = str(self.limit)
+        if include_offset is not None:
+            params["offset"] = str(include_offset)
+        return params
+
+
+def _parse_tristate_filter(value: Any) -> tuple[bool | None, bool]:
+    if value is None:
+        return None, True
+    raw = str(value).strip().lower()
+    if not raw:
+        return None, True
+    if raw in ("1", "true", "yes", "on"):
+        return True, True
+    if raw in ("0", "false", "no", "off"):
+        return False, True
+    return None, False
+
+
+def _parse_queue_state(
+    query: dict[str, Any],
+    *,
+    strict: bool = False,
+) -> tuple[_QueueViewState, str | None]:
+    errors: list[str] = []
+    scope = str(query.get("scope") or "active").strip()
+    if scope not in _QUEUE_SCOPES:
+        message = f"Неизвестная область очереди: {scope}"
+        if strict:
+            errors.append(message)
+        scope = "active"
+    raw_target_kind = str(query.get("target_kind") or "").strip()
+    target_kind = _target_kind_filter(raw_target_kind or None)
+    try:
+        limit = int(str(query.get("limit") or "50"))
+    except ValueError:
+        limit = 50
+    limit = min(200, max(1, limit))
+
+    duration_min_raw = str(query.get("duration_min") or "").strip()
+    duration_max_raw = str(query.get("duration_max") or "").strip()
+
+    def parse_duration(raw: str, label: str) -> float | None:
+        if not raw:
+            return None
+        try:
+            number = float(raw)
+        except ValueError:
+            errors.append(
+                f"{label}: введите конечное неотрицательное число секунд."
+            )
+            return None
+        if not math.isfinite(number) or number < 0.0:
+            errors.append(
+                f"{label}: значение должно быть конечным неотрицательным числом."
+            )
+            return None
+        return number
+
+    duration_min = parse_duration(duration_min_raw, "Минимальная длительность")
+    duration_max = parse_duration(duration_max_raw, "Максимальная длительность")
+    duration_error = bool(errors)
+    if (
+        duration_min is not None
+        and duration_max is not None
+        and duration_min > duration_max
+    ):
+        errors.append(
+            "Минимальная длительность не может быть больше максимальной."
+        )
+        duration_error = True
+    if duration_error:
+        duration_min = None
+        duration_max = None
+
+    completeness = str(query.get("label_completeness") or "").strip()
+    if completeness and completeness not in LABEL_COMPLETENESS_FILTERS:
+        errors.append("Выберите корректный вариант полноты меток.")
+        completeness = ""
+
+    review_state = str(query.get("review_state") or "").strip()
+    if review_state and review_state not in REVIEW_STATE_FILTERS:
+        errors.append("Статус проверки должен быть «проверенные» или «непроверенные».")
+        review_state = ""
+
+    start_trimmed, start_ok = _parse_tristate_filter(query.get("start_trimmed"))
+    if not start_ok:
+        errors.append("Фильтр обрезки начала должен быть «любое», «обрезано» или «не обрезано».")
+    end_trimmed, end_ok = _parse_tristate_filter(query.get("end_trimmed"))
+    if not end_ok:
+        errors.append("Фильтр обрезки конца должен быть «любое», «обрезано» или «не обрезано».")
+    cross_file, cross_ok = _parse_tristate_filter(query.get("cross_file"))
+    if not cross_ok:
+        errors.append("Фильтр нескольких файлов должен быть «да» или «нет».")
+
+    filters = QueueFilters()
+    try:
+        filters = normalize_queue_filters(
+            volume_id=query.get("volume_id"),
+            story_id=query.get("story_id"),
+            recording_id=query.get("recording_id"),
+            source_audio_id=query.get("source_audio_id"),
+            duration_min=duration_min,
+            duration_max=duration_max,
+            actor_id=query.get("actor_id"),
+            role_id=query.get("role_id"),
+            review_state=review_state or None,
+            label_completeness=completeness or None,
+            quality_flag=query.get("quality_flag"),
+            start_trimmed=start_trimmed,
+            end_trimmed=end_trimmed,
+            cross_file=cross_file,
+        )
+    except AnnotationError as exc:
+        errors.append(str(exc))
+
+    if strict and raw_target_kind and target_kind is None:
+        errors.append("target_kind must be paragraph or direct_speech")
+
+    error_text = "; ".join(dict.fromkeys(error for error in errors if error)) or None
+    if strict and error_text:
+        raise AnnotationError(error_text)
+    explicit_open = str(query.get("advanced") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    return (
+        _QueueViewState(
+            scope=scope,
+            target_kind=target_kind,
+            filters=filters,
+            limit=limit,
+            duration_min_raw=duration_min_raw,
+            duration_max_raw=duration_max_raw,
+            advanced_open=bool(explicit_open or error_text),
+        ),
+        error_text,
+    )
+
+
+def _queue_state_from_form(form: dict[str, str]) -> _QueueViewState:
+    query_like: dict[str, Any] = {
+        "scope": form.get("queue_scope") or "active",
+        "limit": form.get("queue_limit") or "50",
+        "target_kind": form.get("view_target_kind") or "",
+    }
+    for key in _QUEUE_FILTER_KEYS:
+        query_like[key] = form.get(f"filter_{key}", "")
+    state, _error = _parse_queue_state(query_like)
+    return state
+
+
+def _queue_state_hidden_inputs(
+    state: _QueueViewState,
+    *,
+    include_scope: bool = True,
+    include_limit: bool = True,
+) -> str:
+    parts: list[str] = []
+    if include_scope:
+        parts.append(
+            f'<input type="hidden" name="queue_scope" value="{_esc(state.scope)}">'
+        )
+    if include_limit:
+        parts.append(
+            f'<input type="hidden" name="queue_limit" value="{state.limit}">'
+        )
+    if state.target_kind:
+        parts.append(
+            f'<input type="hidden" name="view_target_kind" value="{_esc(state.target_kind)}">'
+        )
+    for key, value in state.filters.as_query_params().items():
+        parts.append(
+            f'<input type="hidden" name="filter_{_esc(key)}" value="{_esc(value)}">'
+        )
+    return "".join(parts)
+
+
+def _render_queue_select(
+    name: str,
+    selected_value: str,
+    options: list[tuple[str, str]],
+    *,
+    placeholder: str = "Все",
+    input_id: str | None = None,
+) -> str:
+    rendered = [
+        f'<option value=""{(" selected" if not selected_value else "")}>'
+        f"{_esc(placeholder)}</option>"
+    ]
+    found = False
+    for value, label in options:
+        selected = value == selected_value
+        if selected:
+            found = True
+        rendered.append(
+            f'<option value="{_esc(value)}"{(" selected" if selected else "")}>'
+            f"{_esc(label)}</option>"
+        )
+    if selected_value and not found:
+        rendered.append(
+            f'<option value="{_esc(selected_value)}" selected>'
+            f"Текущее значение: {_esc(selected_value)}</option>"
+        )
+    select_id = input_id or f"queue-{name}"
+    return (
+        f'<select id="{_esc(select_id)}" name="{_esc(name)}">'
+        + "".join(rendered)
+        + "</select>"
+    )
+
+
+def _render_queue_search_combobox(
+    field_id: str,
+    name: str,
+    label: str,
+    selected_value: str,
+    items: list[dict[str, str]],
+    *,
+    placeholder: str,
+    empty_meta: str,
+) -> str:
+    selected = next(
+        (item for item in items if str(item.get("value") or "") == selected_value),
+        None,
+    )
+    display_value = (
+        str(selected.get("label") or "")
+        if selected is not None
+        else selected_value
+    )
+    selected_meta = (
+        str(selected.get("meta") or "")
+        if selected is not None
+        else ("Текущее значение" if selected_value else empty_meta)
+    )
+    return f"""
+<div class="field queue-search-field">
+  <label for="queue-{_esc(field_id)}-search">{_esc(label)}</label>
+  <div class="combobox" data-queue-combobox="{_esc(field_id)}">
+    <input type="hidden" id="queue-{_esc(field_id)}-value" name="{_esc(name)}" value="{_esc(selected_value)}">
+    <div class="combobox-control">
+      <input class="combobox-input" id="queue-{_esc(field_id)}-search" type="text" role="combobox"
+        aria-autocomplete="list" aria-expanded="false" aria-controls="queue-{_esc(field_id)}-listbox"
+        autocomplete="off" placeholder="{_esc(placeholder)}" value="{_esc(display_value)}">
+      <button type="button" class="combobox-toggle" data-queue-combobox-toggle aria-label="Открыть список: {_esc(label)}">▾</button>
+    </div>
+    <div class="combobox-list" id="queue-{_esc(field_id)}-listbox" role="listbox" hidden></div>
+    <div class="picker-hint" id="queue-{_esc(field_id)}-meta">{_esc(selected_meta)}</div>
+  </div>
+</div>
+"""
+
+
+def _render_queue_filter_script(
+    actor_items: list[dict[str, str]],
+    role_items: list[dict[str, str]],
+) -> str:
+    configs_json = _json_for_script(
+        {
+            "actor": {"items": actor_items, "emptyMeta": "Актёр не выбран"},
+            "role": {"items": role_items, "emptyMeta": "Роль не выбрана"},
+        }
+    )
+    return f"""
+<script>
+document.addEventListener('DOMContentLoaded', () => {{
+  const comboboxConfigs = {configs_json};
+
+  function normalizedSearch(value) {{
+    return String(value || '')
+      .normalize('NFKC')
+      .toLocaleLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/\\s+/g, ' ')
+      .trim();
+  }}
+
+  for (const [key, config] of Object.entries(comboboxConfigs)) {{
+    const root = document.querySelector(`[data-queue-combobox="${{key}}"]`);
+    if (!root) continue;
+    const hidden = root.querySelector('input[type="hidden"]');
+    const search = root.querySelector('.combobox-input');
+    const toggle = root.querySelector('[data-queue-combobox-toggle]');
+    const listbox = root.querySelector('.combobox-list');
+    const metaEl = root.querySelector('.picker-hint');
+    if (!hidden || !search || !listbox || !metaEl) continue;
+
+    const items = (config.items || []).map((item) => ({{
+      value: String(item.value || ''),
+      label: String(item.label || ''),
+      meta: String(item.meta || ''),
+      searchText: normalizedSearch(`${{item.label || ''}} ${{item.meta || ''}} ${{item.value || ''}}`)
+    }}));
+    const emptyItem = {{ value: '', label: '— не выбрано —', meta: config.emptyMeta || '', searchText: '' }};
+    let committedValue = hidden.value || '';
+    let committedLabel = search.value || '';
+    let committedMeta = metaEl.textContent || config.emptyMeta || '';
+
+    function closeList() {{
+      listbox.hidden = true;
+      search.setAttribute('aria-expanded', 'false');
+    }}
+
+    function openList() {{
+      listbox.hidden = false;
+      search.setAttribute('aria-expanded', 'true');
+    }}
+
+    function restoreInput() {{
+      search.value = committedValue ? committedLabel : '';
+      metaEl.textContent = committedValue ? committedMeta : (config.emptyMeta || '');
+    }}
+
+    function renderList(query) {{
+      const normalizedQuery = normalizedSearch(query);
+      const matches = items.filter((item) => !normalizedQuery || item.searchText.includes(normalizedQuery));
+      listbox.replaceChildren();
+      for (const item of [emptyItem, ...matches]) {{
+        const wrapper = document.createElement('div');
+        wrapper.className = 'combobox-option';
+        if (item.value === committedValue) wrapper.classList.add('active');
+        wrapper.setAttribute('role', 'option');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'combobox-option-main';
+        const title = document.createElement('span');
+        title.textContent = item.value ? item.label : emptyItem.label;
+        button.appendChild(title);
+        if (item.meta) {{
+          const meta = document.createElement('span');
+          meta.className = 'combobox-meta';
+          meta.textContent = item.meta;
+          button.appendChild(meta);
+        }}
+        button.addEventListener('click', () => {{
+          committedValue = item.value;
+          committedLabel = item.value ? item.label : '';
+          committedMeta = item.meta || config.emptyMeta || '';
+          hidden.value = committedValue;
+          search.value = committedLabel;
+          metaEl.textContent = committedValue ? committedMeta : (config.emptyMeta || '');
+          closeList();
+        }});
+        wrapper.appendChild(button);
+        listbox.appendChild(wrapper);
+      }}
+      if (normalizedQuery && !matches.length) {{
+        const empty = document.createElement('div');
+        empty.className = 'combobox-empty';
+        empty.textContent = 'Ничего не найдено';
+        listbox.appendChild(empty);
+      }}
+    }}
+
+    function moveActive(delta) {{
+      const options = Array.from(listbox.querySelectorAll('.combobox-option'));
+      if (!options.length) return;
+      let index = options.findIndex((option) => option.classList.contains('active'));
+      index = index < 0 ? (delta > 0 ? 0 : options.length - 1) : index + delta;
+      index = Math.max(0, Math.min(options.length - 1, index));
+      options.forEach((option) => option.classList.remove('active'));
+      options[index].classList.add('active');
+      options[index].scrollIntoView({{ block: 'nearest' }});
+    }}
+
+    search.addEventListener('focus', () => {{
+      renderList('');
+      openList();
+      search.select();
+    }});
+    search.addEventListener('input', () => {{
+      renderList(search.value);
+      openList();
+    }});
+    search.addEventListener('blur', () => {{
+      setTimeout(() => {{
+        if (!root.contains(document.activeElement)) {{
+          closeList();
+          restoreInput();
+        }}
+      }}, 120);
+    }});
+    search.addEventListener('keydown', (event) => {{
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {{
+        event.preventDefault();
+        if (listbox.hidden) {{
+          renderList('');
+          openList();
+        }}
+        moveActive(event.key === 'ArrowDown' ? 1 : -1);
+      }} else if (event.key === 'Enter') {{
+        event.preventDefault();
+        if (!listbox.hidden) {{
+          const active = listbox.querySelector('.combobox-option.active') || listbox.querySelector('.combobox-option');
+          if (active) active.querySelector('button')?.click();
+        }}
+      }} else if (event.key === 'Escape') {{
+        event.preventDefault();
+        closeList();
+        restoreInput();
+      }}
+    }});
+    listbox.addEventListener('mousedown', (event) => event.preventDefault());
+    if (toggle) {{
+      toggle.addEventListener('mousedown', (event) => event.preventDefault());
+      toggle.addEventListener('click', () => {{
+        search.focus();
+        renderList('');
+        openList();
+      }});
+    }}
+  }}
+
+  const filterForm = document.getElementById('queue-filter-form');
+  const advanced = document.getElementById('advanced-filters');
+  const advancedInput = document.getElementById('queue-advanced-open');
+  if (filterForm && advanced && advancedInput) {{
+    filterForm.addEventListener('submit', () => {{
+      advancedInput.value = advanced.open ? '1' : '';
+    }});
+  }}
+}});
+</script>
+"""
+
+
+def _render_advanced_queue_filters(
+    state: _QueueViewState,
+    options: dict[str, Any],
+) -> tuple[str, list[dict[str, str]], list[dict[str, str]]]:
+    filters = state.filters
+    actor_items = [
+        {
+            "value": str(actor["actor_id"]),
+            "label": str(actor["display_name"]),
+            "meta": (
+                ("Основной состав · " if actor.get("source_priority") else "")
+                + f"Кредитов: {actor.get('credit_count') or 0}"
+            ),
+        }
+        for actor in options.get("actors") or []
+    ]
+    role_items = [
+        {
+            "value": str(role["role_id"]),
+            "label": str(role["display_name"]),
+            "meta": (
+                "Сохранённая роль · из каста"
+                if role.get("origin") == "cast"
+                else "Сохранённая роль"
+            ),
+        }
+        for role in options.get("roles") or []
+    ]
+    actor_html = _render_queue_search_combobox(
+        "actor",
+        "actor_id",
+        "Актёр",
+        filters.actor_id or "",
+        actor_items,
+        placeholder="Поиск актёра...",
+        empty_meta="Актёр не выбран",
+    )
+    role_html = _render_queue_search_combobox(
+        "role",
+        "role_id",
+        "Роль",
+        filters.role_id or "",
+        role_items,
+        placeholder="Поиск роли...",
+        empty_meta="Роль не выбрана",
+    )
+
+    volume_options = [
+        (
+            str(volume["volume_id"]),
+            f"Том {volume['display_number']} · {volume['title']} · {volume['volume_id']}",
+        )
+        for volume in options.get("volumes") or []
+    ]
+    kind_labels = {
+        "prologue": "пролог",
+        "story": "рассказ",
+        "interlude": "интерлюдия",
+    }
+    story_options = []
+    for section in options.get("sections") or []:
+        kind = str(section.get("section_kind") or "")
+        kind_label = kind_labels.get(kind, kind)
+        title = str(section.get("title") or "").strip() or str(section["section_id"])
+        label = (
+            f"Том {section['volume_number']} · {title} · "
+            f"раздел {section['section_ordinal']} · {section['section_id']}"
+        )
+        if kind_label:
+            label += f" ({kind_label})"
+        story_options.append(
+            (f"{section['volume_id']}:{section['section_id']}", label)
+        )
+    recording_options = [
+        (
+            str(recording["recording_id"]),
+            f"Том {recording['volume_number']} · {recording['title']} · {recording['recording_id']}",
+        )
+        for recording in options.get("recordings") or []
+    ]
+    filename_counts: dict[str, int] = {}
+    for source in options.get("audio_sources") or []:
+        file_name = str(source.get("file_name") or source.get("reference_path") or source["source_audio_id"])
+        filename_counts[file_name] = filename_counts.get(file_name, 0) + 1
+    audio_options = []
+    for source in options.get("audio_sources") or []:
+        file_name = str(source.get("file_name") or source.get("reference_path") or source["source_audio_id"])
+        label = file_name
+        recording_ids = list(source.get("recording_ids") or [])
+        if recording_ids:
+            label += f" · {', '.join(recording_ids)}"
+        if filename_counts.get(file_name, 0) > 1:
+            label += f" · {source['source_audio_id']}"
+        audio_options.append((str(source["source_audio_id"]), label))
+
+    quality_options = [
+        (
+            str(item["value"]),
+            str(item["label"])
+            if str(item["label"]) == str(item["value"])
+            else f"{item['label']} · {item['value']}",
+        )
+        for item in options.get("quality_flags") or []
+    ]
+    completeness_options = [
+        ("both_present", "Обе метки заполнены"),
+        ("missing_actor", "Нет актёра (включая оба пустых)"),
+        ("missing_role", "Нет роли (включая оба пустых)"),
+        ("both_missing", "Обе метки отсутствуют"),
+    ]
+    review_state_options = [
+        ("reviewed", "Проверенные"),
+        ("unreviewed", "Непроверенные"),
+    ]
+    trim_options = [("1", "Обрезано"), ("0", "Не обрезано")]
+    cross_options = [("1", "Да, более одного файла"), ("0", "Нет, один файл")]
+
+    def tristate_value(value: bool | None) -> str:
+        if value is None:
+            return ""
+        return "1" if value else "0"
+
+    open_attr = " open" if state.advanced_open else ""
+    count = filters.active_count
+    html = f"""
+<details class="advanced-filters" id="advanced-filters"{open_attr}>
+  <summary class="button secondary" id="advanced-filters-button">
+    Дополнительные фильтры
+    <span class="badge info" id="active-advanced-filter-count">Активно: {count}</span>
+  </summary>
+  <div class="advanced-filter-grid">
+    <fieldset class="filter-group">
+      <legend>Длительность аудио</legend>
+      <div class="filter-row">
+        <div class="field">
+          <label for="duration_min">Минимум, с</label>
+          <input id="duration_min" name="duration_min" type="number" step="any" min="0" value="{_esc(state.duration_min_raw)}">
+        </div>
+        <div class="field">
+          <label for="duration_max">Максимум, с</label>
+          <input id="duration_max" name="duration_max" type="number" step="any" min="0" value="{_esc(state.duration_max_raw)}">
+        </div>
+      </div>
+      <p class="picker-hint">Сумма действующих сегментов без промежутков; границы включительно.</p>
+    </fieldset>
+    <fieldset class="filter-group">
+      <legend>Актёр и роль</legend>
+      {actor_html}
+      {role_html}
+      <p class="picker-hint">Совпадение по сохранённым ID; непроверенные клипы не учитываются.</p>
+    </fieldset>
+    <fieldset class="filter-group">
+      <legend>Источник</legend>
+      <div class="field">
+        <label for="queue-volume_id">Том</label>
+        {_render_queue_select('volume_id', filters.volume_id or '', volume_options, placeholder='Все тома')}
+      </div>
+      <div class="field">
+        <label for="queue-story_id">Рассказ / раздел</label>
+        {_render_queue_select('story_id', filters.story_id or '', story_options, placeholder='Все рассказы и разделы')}
+      </div>
+      <div class="field">
+        <label for="queue-recording_id">Запись</label>
+        {_render_queue_select('recording_id', filters.recording_id or '', recording_options, placeholder='Все записи')}
+      </div>
+      <div class="field">
+        <label for="queue-source_audio_id">Исходный аудиофайл</label>
+        {_render_queue_select('source_audio_id', filters.source_audio_id or '', audio_options, placeholder='Все файлы')}
+      </div>
+      <p class="picker-hint">Нет отдельного номера рассказа/записи: показаны том, название, section_id, номер раздела в книге (с прологом/интерлюдиями) и recording_id; одинаковые section_id различаются по volume_id.</p>
+    </fieldset>
+    <fieldset class="filter-group">
+      <legend>Проверка и метки</legend>
+      <div class="field">
+        <label for="queue-review-state">Статус проверки</label>
+        {_render_queue_select('review_state', filters.review_state or '', review_state_options, placeholder='Любой статус', input_id='queue-review-state')}
+      </div>
+      <div class="field">
+        <label for="queue-label-completeness">Полнота меток</label>
+        {_render_queue_select('label_completeness', filters.label_completeness or '', completeness_options, placeholder='Любая полнота', input_id='queue-label-completeness')}
+      </div>
+      <p class="picker-hint">«Нет актёра/роли» и «обе отсутствуют» включают непроверенные клипы.</p>
+    </fieldset>
+    <fieldset class="filter-group">
+      <legend>Качество и границы</legend>
+      <div class="field">
+        <label for="queue-quality-flag">Флаг качества</label>
+        {_render_queue_select('quality_flag', filters.quality_flag or '', quality_options, placeholder='Любой флаг', input_id='queue-quality-flag')}
+      </div>
+      <div class="filter-row">
+        <div class="field">
+          <label for="queue-start-trimmed">Начало обрезано</label>
+          {_render_queue_select('start_trimmed', tristate_value(filters.start_trimmed), trim_options, placeholder='Любое', input_id='queue-start-trimmed')}
+        </div>
+        <div class="field">
+          <label for="queue-end-trimmed">Конец обрезан</label>
+          {_render_queue_select('end_trimmed', tristate_value(filters.end_trimmed), trim_options, placeholder='Любое', input_id='queue-end-trimmed')}
+        </div>
+      </div>
+      <div class="field">
+        <label for="queue-cross-file">Несколько исходных файлов</label>
+        {_render_queue_select('cross_file', tristate_value(filters.cross_file), cross_options, placeholder='Любое', input_id='queue-cross-file')}
+      </div>
+      <p class="picker-hint">Качество и обрезка: проверка, для непроверенных — флаги предложения.</p>
+    </fieldset>
+  </div>
+</details>
+"""
+    return html, actor_items, role_items
+
+
 def _render_queue(
     library: AnnotationLibrary,
     query: dict[str, str],
 ) -> bytes:
-    scope = query.get("scope", "active")
-    if scope not in {"active", "skipped", "retained", "changed", "reviewed", "all"}:
-        scope = "active"
-    volume_id = query.get("volume_id") or None
-    recording_id = query.get("recording_id") or None
-    target_kind = _target_kind_filter(query.get("target_kind"))
+    state, filter_error = _parse_queue_state(query)
     try:
         offset = max(0, int(query.get("offset", "0")))
     except ValueError:
         offset = 0
-    try:
-        limit = min(200, max(1, int(query.get("limit", "50"))))
-    except ValueError:
-        limit = 50
+    limit = state.limit
     try:
         queue_data = library.list_queue(
-            scope=scope,
-            volume_id=volume_id,
-            recording_id=recording_id,
-            target_kind=target_kind,
+            scope=state.scope,
+            target_kind=state.target_kind,
+            filters=state.filters,
             limit=limit,
             offset=offset,
         )
+        filter_options = library.queue_filter_options()
     except AnnotationError as exc:
-        return _page("Очередь", f'<div class="error">{_esc(exc)}</div>')
+        return _page("Очередь", "", error=str(exc))
+
+    base_params = state.query_params(
+        include_scope=True,
+        include_limit=True,
+    )
 
     def scope_link(label: str, key: str) -> str:
-        params = {"scope": key}
-        if volume_id:
-            params["volume_id"] = volume_id
-        if recording_id:
-            params["recording_id"] = recording_id
-        if target_kind:
-            params["target_kind"] = target_kind
-        params["limit"] = str(limit)
-        active = " active" if key == scope else ""
+        params = dict(base_params)
+        params["scope"] = key
+        params.pop("offset", None)
+        active = " active" if key == state.scope else ""
         return f'<a class="button secondary{active}" href="/queue?{urlencode(params)}">{_esc(label)}</a>'
 
     rows_html = []
+    target_link_params = state.query_params(
+        include_scope=True,
+        include_limit=True,
+    )
     for item in queue_data["items"]:
         badges = []
         if item["reviewed"]:
@@ -1674,10 +2387,9 @@ def _render_queue(
         if item["cross_file"]:
             badges.append(_badge("cross-file", "info"))
         position = item.get("queue_position") or "—"
-        target_params = {"target_kind": target_kind} if target_kind else {}
         target_href = f"/targets/{quote(item['clip_id'])}"
-        if target_params:
-            target_href += "?" + urlencode(target_params)
+        if target_link_params:
+            target_href += "?" + urlencode(target_link_params)
         rows_html.append(
             "<tr>"
             f"<td>{_esc(position)}</td>"
@@ -1697,27 +2409,28 @@ def _render_queue(
         + "".join(rows_html)
         + "</tbody></table></div>"
         if rows_html
-        else '<div class="panel muted">В выбранной области нет записей.</div>'
+        else (
+            '<div class="panel muted">Ничего не найдено по выбранным фильтрам. '
+            "Измените условия или нажмите «Сбросить».</div>"
+            if state.target_kind or state.filters.active_count
+            else '<div class="panel muted">В выбранной области нет записей.</div>'
+        )
     )
     total = queue_data["total"]
     pager_parts = []
     if offset > 0:
-        prev_params = {"scope": scope, "offset": str(max(0, offset - limit)), "limit": str(limit)}
-        if volume_id:
-            prev_params["volume_id"] = volume_id
-        if recording_id:
-            prev_params["recording_id"] = recording_id
-        if target_kind:
-            prev_params["target_kind"] = target_kind
+        prev_params = state.query_params(
+            include_scope=True,
+            include_limit=True,
+            include_offset=max(0, offset - limit),
+        )
         pager_parts.append(f'<a class="button secondary" href="/queue?{urlencode(prev_params)}">← Назад</a>')
     if offset + limit < total:
-        next_params = {"scope": scope, "offset": str(offset + limit), "limit": str(limit)}
-        if volume_id:
-            next_params["volume_id"] = volume_id
-        if recording_id:
-            next_params["recording_id"] = recording_id
-        if target_kind:
-            next_params["target_kind"] = target_kind
+        next_params = state.query_params(
+            include_scope=True,
+            include_limit=True,
+            include_offset=offset + limit,
+        )
         pager_parts.append(f'<a class="button secondary" href="/queue?{urlencode(next_params)}">Вперёд →</a>')
     pager_parts.append(
         f'<span class="muted">Показано {offset + 1 if total else 0}–{min(offset + limit, total)} из {total}</span>'
@@ -1727,44 +2440,62 @@ def _render_queue(
         "paragraph": "Остальные (абзацы)",
     }
     kind_options = [
-        f'<option value=""{(" selected" if not target_kind else "")}>Все типы</option>',
-        f'<option value="direct_speech"{(" selected" if target_kind == "direct_speech" else "")}>Только прямая речь</option>',
-        f'<option value="paragraph"{(" selected" if target_kind == "paragraph" else "")}>Остальные (абзацы)</option>',
+        f'<option value=""{(" selected" if not state.target_kind else "")}>Все типы</option>',
+        f'<option value="direct_speech"{(" selected" if state.target_kind == "direct_speech" else "")}>Только прямая речь</option>',
+        f'<option value="paragraph"{(" selected" if state.target_kind == "paragraph" else "")}>Остальные (абзацы)</option>',
     ]
-    filter_hidden = [
-        f'<input type="hidden" name="scope" value="{_esc(scope)}">',
-        f'<input type="hidden" name="limit" value="{limit}">',
-    ]
-    if volume_id:
-        filter_hidden.append(f'<input type="hidden" name="volume_id" value="{_esc(volume_id)}">')
-    if recording_id:
-        filter_hidden.append(f'<input type="hidden" name="recording_id" value="{_esc(recording_id)}">')
-    reset_params = {"scope": scope, "limit": str(limit)}
-    if volume_id:
-        reset_params["volume_id"] = volume_id
-    if recording_id:
-        reset_params["recording_id"] = recording_id
-    resume_params = {"target_kind": target_kind} if target_kind else {}
+    advanced_html, actor_items, role_items = _render_advanced_queue_filters(
+        state,
+        filter_options,
+    )
+    reset_params: dict[str, str] = {"scope": state.scope, "limit": str(limit)}
+    if state.target_kind:
+        reset_params["target_kind"] = state.target_kind
+    resume_params = state.filters.as_query_params()
+    if state.target_kind:
+        resume_params["target_kind"] = state.target_kind
     resume_href = "/review" + (f"?{urlencode(resume_params)}" if resume_params else "")
     filter_form = f"""
-<form class="panel filters" method="get" action="/queue">
-  {''.join(filter_hidden)}
-  <div class="field">
-    <label for="target_kind">Тип цели</label>
-    <select id="target_kind" name="target_kind">{''.join(kind_options)}</select>
+<form class="panel queue-filters" id="queue-filter-form" method="get" action="/queue">
+  <input type="hidden" name="scope" value="{_esc(state.scope)}">
+  <input type="hidden" name="limit" value="{limit}">
+  <input type="hidden" name="advanced" id="queue-advanced-open" value="{'1' if state.advanced_open else ''}">
+  <div class="queue-filter-top">
+    <div class="field">
+      <label for="target_kind">Тип цели</label>
+      <select id="target_kind" name="target_kind">{''.join(kind_options)}</select>
+    </div>
   </div>
-  <button type="submit">Применить</button>
-  <a class="button secondary" href="/queue?{urlencode(reset_params)}">Сбросить</a>
+  {advanced_html}
+  <div class="filter-actions">
+    <button type="submit">Применить</button>
+    <a class="button secondary" href="/queue?{urlencode(reset_params)}">Сбросить</a>
+  </div>
 </form>
+{_render_queue_filter_script(actor_items, role_items)}
 """
+    applied_filters = []
+    if state.filters.volume_id:
+        applied_filters.append(f"том {state.filters.volume_id}")
+    if state.filters.story_id:
+        applied_filters.append(f"раздел {state.filters.story_id}")
+    if state.filters.recording_id:
+        applied_filters.append(f"запись {state.filters.recording_id}")
+    if state.filters.source_audio_id:
+        applied_filters.append(f"файл {state.filters.source_audio_id}")
+    applied_suffix = (
+        " · дополнительные фильтры: " + ", ".join(applied_filters)
+        if applied_filters
+        else ""
+    )
     body = f"""
 <h1>Очередь проверки</h1>
-<p class="muted">Область: <span class="mono">{_esc(scope)}</span>
-{(' · том ' + _esc(volume_id)) if volume_id else ''}
-{(' · запись ' + _esc(recording_id)) if recording_id else ''}
-{(' · тип ' + _esc(kind_labels.get(target_kind, target_kind))) if target_kind else ''}</p>
+<p class="muted">Область: <span class="mono">{_esc(state.scope)}</span>
+{(' · тип ' + _esc(kind_labels.get(state.target_kind, state.target_kind))) if state.target_kind else ''}
+{_esc(applied_suffix)}</p>
 <p><a class="button" href="{resume_href}">Продолжить с первого непроверенного</a></p>
 {filter_form}
+<p class="queue-match-count" id="queue-match-count">Совпадений: <strong>{total}</strong></p>
 <div class="grid">
   <div class="stat"><div class="value">{_esc(queue_data['active_total'])}</div><div class="label">В активной очереди</div></div>
   <div class="stat"><div class="value">{_esc(queue_data['reviewed_total'])}</div><div class="label">Проверено</div></div>
@@ -1775,7 +2506,7 @@ def _render_queue(
 {table_html}
 <div class="pager">{''.join(pager_parts)}</div>
 """
-    return _page("Очередь", body)
+    return _page("Очередь", body, error=filter_error)
 
 
 def _render_segment_table(segments: list[dict[str, Any]], *, raw_segments: list[dict[str, Any]] | None = None) -> str:
@@ -1858,13 +2589,27 @@ def _effective_label_values(
     detail: dict[str, Any],
     edited_labels: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    review = detail.get("review") or {}
-    role_id = str(review.get("role_id") or "")
+    stored_review = detail.get("review")
+    review = stored_review or {}
+    defaults = detail.get("label_defaults") or {}
+    role_id = str(
+        review.get("role_id")
+        or (defaults.get("role_id") if stored_review is None else "")
+        or ""
+    )
     values: dict[str, Any] = {
         "role_choice": f"role:{role_id}" if role_id else "",
-        "actor_id": str(review.get("actor_id") or ""),
+        "actor_id": str(
+            review.get("actor_id")
+            or (defaults.get("actor_id") if stored_review is None else "")
+            or ""
+        ),
         "role_evidence": str(review.get("role_evidence") or ""),
-        "cast_credit_id": str(review.get("cast_credit_id") or ""),
+        "cast_credit_id": str(
+            review.get("cast_credit_id")
+            or (defaults.get("cast_credit_id") if stored_review is None else "")
+            or ""
+        ),
         "scene_id": str(review.get("scene_id") or ""),
         "quality_flags": list(review.get("quality_flags") or []),
         "custom_quality_flags": "",
@@ -1889,14 +2634,12 @@ def _effective_label_values(
 
 def _role_option_label(item: dict[str, Any]) -> str:
     name = str(item.get("name") or item.get("display_name") or "")
-    scope_label = str(item.get("scope_label") or "")
     if item.get("role_id"):
         suffix = " · из каста" if item.get("origin") == "cast" else ""
-        return f"{name} · {scope_label}{suffix}"
+        return f"{name}{suffix}"
     count = item.get("candidate_count")
     count_text = f" ({count})" if isinstance(count, int) and count else ""
-    scope_hint = f" · {scope_label}" if scope_label else ""
-    return f"{name} · из каста{count_text}{scope_hint}"
+    return f"{name} · из каста{count_text}"
 
 
 def _selected_role_option(
@@ -2016,7 +2759,7 @@ def _render_cast_candidates(
         )
     return (
         '<fieldset class="candidate-box" id="cast-candidates">'
-        '<legend>Кандидаты из каста <span class="muted">(вручную)</span></legend>'
+        '<legend>Кандидаты из каста</legend>'
         + "".join(options)
         + note
         + "</fieldset>"
@@ -2070,6 +2813,12 @@ def _render_label_sidebar(
         f'<option value="{_esc(scene_id)}"></option>' for scene_id in scene_values
     )
     details_open_attr = " open" if details_open else ""
+    inherited_hint = ""
+    if detail.get("label_defaults") and detail.get("review") is None:
+        inherited_hint = (
+            '<p class="picker-hint">Актёр и роль перенесены из предыдущего абзаца '
+            "и сохранятся вместе с проверкой.</p>"
+        )
 
     return f"""
 <aside class="review-sidebar" id="labels-editor" aria-label="Роль, актёр и метки">
@@ -2089,11 +2838,12 @@ def _render_label_sidebar(
         has_role=bool(str(values.get("role_choice") or "").strip()),
     )}
     <p class="candidate-status" id="candidate-status"></p>
+    {inherited_hint}
     <div class="sidebar-field">
       <label for="role-evidence">Основание роли</label>
       <input form="boundary-form" id="role-evidence" name="role_evidence" type="text" value="{_esc(values.get('role_evidence') or '')}" placeholder="Ремарка или контекст">
     </div>
-    <p class="picker-hint">Неизвестная роль, актёр или оба значения допустимы. Кредит каста подтверждает актёра вручную.</p>
+    <p class="picker-hint">Неизвестная роль, актёр или оба значения допустимы. Кредит каста подтверждает актёра; если у роли в касте один актёр, он выбирается автоматически.</p>
   </div>
   <div class="panel sidebar-panel">
     <details class="sidebar-details" id="label-details"{details_open_attr}>
@@ -2130,9 +2880,15 @@ def _render_boundary_editor(
     end_trimmed: bool = False,
     has_error: bool = False,
     view_target_kind: str | None = None,
+    queue_state: _QueueViewState | None = None,
     can_skip: bool = True,
 ) -> str:
     clip_id = detail["clip"]["clip_id"]
+    if queue_state is None:
+        queue_state = _QueueViewState(
+            target_kind=_target_kind_filter(view_target_kind)
+        )
+    view_target_kind = queue_state.target_kind
     lookup = _segment_info_lookup(detail)
     role_options_json = _json_for_script(
         list((detail.get("label_options") or {}).get("roles") or [])
@@ -2213,14 +2969,13 @@ def _render_boundary_editor(
         "context_sec": f"{DEFAULT_CONTEXT_SECONDS:g}",
     }
     context_url = f"{target_base}/playback.wav?{urlencode(context_params)}"
-    restore_params: dict[str, str] = {"restore": "proposal"}
-    if view_target_kind:
-        restore_params["target_kind"] = view_target_kind
+    restore_params: dict[str, str] = queue_state.query_params()
+    restore_params["restore"] = "proposal"
     restore_url = f"/targets/{quote(clip_id)}?{urlencode(restore_params)}"
-    view_kind_input = (
-        f'<input type="hidden" name="view_target_kind" value="{_esc(view_target_kind)}">'
-        if view_target_kind
-        else ""
+    view_kind_input = _queue_state_hidden_inputs(
+        queue_state,
+        include_scope=False,
+        include_limit=False,
     )
     start_checked = " checked" if start_trimmed else ""
     end_checked = " checked" if end_trimmed else ""
@@ -2414,20 +3169,18 @@ document.addEventListener('DOMContentLoaded', () => {{
   const roleItems = [{{ value: '', name: '', normalizedName: '', meta: 'Роль не выбрана', searchText: normalizedLabel('роль не указана'), baseOrder: -1 }}];
   for (const [index, item] of castRoleOptions.entries()) {{
     const name = item.name || item.display_name || '';
-    const scope = item.scope_label || '';
     const isSaved = Boolean(item.role_id);
     const origin = isSaved
       ? (item.origin === 'cast' ? 'Сохранённая роль · из каста' : 'Сохранённая роль')
       : 'Из каста';
     const count = !isSaved && item.candidate_count ? ` (${{item.candidate_count}})` : '';
     const metaParts = [`${{origin}}${{count}}`];
-    if (scope) metaParts.push(scope);
     roleItems.push({{
       value: item.value || '',
       name: name,
       normalizedName: item.normalized_name || normalizedLabel(name),
       meta: metaParts.join(' · '),
-      searchText: normalizedLabel(`${{name}} ${{scope}} ${{origin}}`),
+      searchText: normalizedLabel(`${{name}} ${{origin}}`),
       baseOrder: index
     }});
   }}
@@ -2624,13 +3377,36 @@ document.addEventListener('DOMContentLoaded', () => {{
     }}
   }}
 
-  function renderCandidateList(items, emptyMessage) {{
-    if (!castCandidatesEl) return;
+  function uniqueActorCandidate(items) {{
+    const byActor = new Map();
+    for (const item of items || []) {{
+      const actorId = item.actor_id || '';
+      if (!actorId) continue;
+      if (!byActor.has(actorId)) byActor.set(actorId, item);
+    }}
+    return byActor.size === 1 ? Array.from(byActor.values())[0] : null;
+  }}
+
+  function renderCandidateList(items, emptyMessage, preferredActorId = '') {{
+    if (!castCandidatesEl) return null;
     const checked = castCandidatesEl.querySelector('input[name="cast_credit_id"]:checked');
     const currentCredit = checked ? checked.value : '';
+    const candidateItems = items || [];
+    const currentCandidate = candidateItems.find((item) =>
+      Boolean(currentCredit && item.cast_credit_id === currentCredit)
+    ) || null;
+    let autoCandidate = null;
+    if (!currentCandidate) {{
+      autoCandidate = preferredActorId
+        ? candidateItems.find((item) => item.actor_id === preferredActorId) || null
+        : uniqueActorCandidate(candidateItems);
+    }}
+    const checkedCreditId = currentCandidate
+      ? currentCandidate.cast_credit_id
+      : (autoCandidate ? autoCandidate.cast_credit_id : '');
     castCandidatesEl.replaceChildren();
     const legend = document.createElement('legend');
-    legend.textContent = 'Кандидаты из каста (вручную)';
+    legend.textContent = 'Кандидаты из каста';
     castCandidatesEl.appendChild(legend);
 
     function appendCandidate(creditId, actorId, actorName, title, meta, isChecked) {{
@@ -2660,31 +3436,26 @@ document.addEventListener('DOMContentLoaded', () => {{
       castCandidatesEl.appendChild(label);
     }}
 
-    appendCandidate('', '', '', 'Без кредита каста', '', !currentCredit);
-    let foundCurrent = false;
-    for (const item of items || []) {{
+    appendCandidate('', '', '', 'Без кредита каста', '', !checkedCreditId);
+    for (const item of candidateItems) {{
       const creditId = item.cast_credit_id || '';
-      const isCurrent = Boolean(currentCredit && creditId === currentCredit);
-      if (isCurrent) foundCurrent = true;
+      const isChecked = Boolean(checkedCreditId && creditId === checkedCreditId);
       appendCandidate(
         creditId,
         item.actor_id || '',
         item.actor_name || item.credited_person || '',
         `${{item.actor_name || item.credited_person || ''}} — ${{item.clean_label || ''}}`,
         `${{item.provenance || ''}} · исходно: ${{item.raw_item || ''}}`,
-        isCurrent
+        isChecked
       );
     }}
-    if (currentCredit && !foundCurrent) {{
-      const first = castCandidatesEl.querySelector('input[name="cast_credit_id"][value=""]');
-      if (first) first.checked = true;
-    }}
-    if (!(items || []).length) {{
+    if (!candidateItems.length) {{
       const note = document.createElement('p');
       note.className = 'picker-hint';
       note.textContent = emptyMessage || 'Совпадений в касте нет. Актёра можно подтвердить вручную или оставить неизвестным.';
       castCandidatesEl.appendChild(note);
     }}
+    return autoCandidate;
   }}
 
   function applyActorToCreditState() {{
@@ -2758,18 +3529,18 @@ document.addEventListener('DOMContentLoaded', () => {{
     if (item) commitActor(item, true);
   }}
 
-  function loadCandidatesForRole(roleValueText) {{
+  function loadCandidatesForRole(roleValueText, preferredActorId = '') {{
     if (!roleValueText) {{
       renderCandidateList([], 'Выберите роль, чтобы увидеть кандидатов из каста.');
       if (candidateStatus) candidateStatus.textContent = '';
       return;
     }}
     if (roleValueText.startsWith('role:')) {{
-      fetchCandidates({{ role_id: roleValueText.slice('role:'.length) }});
+      fetchCandidates({{ role_id: roleValueText.slice('role:'.length) }}, preferredActorId);
     }} else if (roleValueText.startsWith('cast:')) {{
-      fetchCandidates({{ role_key: roleValueText.slice('cast:'.length) }});
+      fetchCandidates({{ role_key: roleValueText.slice('cast:'.length) }}, preferredActorId);
     }} else {{
-      fetchCandidates({{ role_name: roleValueText }});
+      fetchCandidates({{ role_name: roleValueText }}, preferredActorId);
     }}
   }}
 
@@ -2783,11 +3554,16 @@ document.addEventListener('DOMContentLoaded', () => {{
     if (roleSearch) roleSearch.value = roleCommittedLabel;
     if (roleSelectedMeta) roleSelectedMeta.textContent = item.value ? item.meta : 'Роль не выбрана';
     closeList(roleListbox, roleSearch);
+    let preferredActorId = '';
     if (activeRoleKey && activeActorId) {{
       const roleActors = roleActorIds.get(activeRoleKey) || new Set();
-      if (!roleActors.has(activeActorId)) clearActorSelection();
+      if (!roleActors.has(activeActorId)) {{
+        clearActorSelection();
+      }} else {{
+        preferredActorId = activeActorId;
+      }}
     }}
-    loadCandidatesForRole(item.value);
+    loadCandidatesForRole(item.value, preferredActorId);
   }}
 
   async function toggleRolePin(item) {{
@@ -2823,7 +3599,7 @@ document.addEventListener('DOMContentLoaded', () => {{
     }}
   }}
 
-  async function fetchCandidates(params) {{
+  async function fetchCandidates(params, preferredActorId = '') {{
     if (!candidateStatus) return;
     candidateStatus.textContent = 'Ищем кандидатов в касте…';
     try {{
@@ -2831,10 +3607,15 @@ document.addEventListener('DOMContentLoaded', () => {{
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Не удалось получить кандидатов каста');
       const items = data.items || [];
-      renderCandidateList(items);
-      candidateStatus.textContent = items.length
-        ? `Кандидатов: ${{items.length}}. Выберите кредит для подтверждения актёра.`
-        : '';
+      const autoVerified = renderCandidateList(items, undefined, preferredActorId);
+      if (autoVerified) {{
+        commitActorById(autoVerified.actor_id || '', autoVerified.actor_name || autoVerified.credited_person || '');
+        candidateStatus.textContent = `Актёр подтверждён по касту: ${{autoVerified.actor_name || autoVerified.credited_person || ''}}${{autoVerified.provenance ? ' · ' + autoVerified.provenance : ''}}`;
+      }} else {{
+        candidateStatus.textContent = items.length
+          ? `Кандидатов: ${{items.length}}. Выберите кредит для подтверждения актёра.`
+          : '';
+      }}
     }} catch (error) {{
       renderCandidateList([], error.message || String(error));
       candidateStatus.textContent = error.message || String(error);
@@ -3042,6 +3823,7 @@ def _render_target(
     edited_labels: dict[str, Any] | None = None,
     edited_cast_candidates: list[dict[str, Any]] | None = None,
     view_target_kind: str | None = None,
+    queue_state: _QueueViewState | None = None,
 ) -> bytes:
     clip = detail["clip"]
     section = detail["section"]
@@ -3050,17 +3832,23 @@ def _render_target(
     proposal = detail["current_proposal"]
     review = detail["review"]
     queue_context = detail["queue"]
-    view_target_kind = _target_kind_filter(view_target_kind)
+    if queue_state is None:
+        queue_state = _QueueViewState(
+            target_kind=_target_kind_filter(view_target_kind)
+        )
+    view_target_kind = queue_state.target_kind
+    target_query = queue_state.query_params()
 
     def target_url(clip_target_id: str) -> str:
-        if not view_target_kind:
-            return f"/targets/{quote(clip_target_id)}"
-        return f"/targets/{quote(clip_target_id)}?{urlencode({'target_kind': view_target_kind})}"
+        href = f"/targets/{quote(clip_target_id)}"
+        if target_query:
+            href += "?" + urlencode(target_query)
+        return href
 
-    view_kind_form_input = (
-        f'<input type="hidden" name="view_target_kind" value="{_esc(view_target_kind)}">'
-        if view_target_kind
-        else ""
+    view_kind_form_input = _queue_state_hidden_inputs(
+        queue_state,
+        include_scope=False,
+        include_limit=False,
     )
 
     def navigation_button(label: str, target: str | None, *, primary: bool = False) -> str:
@@ -3200,6 +3988,7 @@ def _render_target(
             end_trimmed=editable_end_trimmed,
             has_error=bool(error),
             view_target_kind=view_target_kind,
+            queue_state=queue_state,
             can_skip=review is None,
         )
         label_values = _effective_label_values(detail, edited_labels)
@@ -3237,7 +4026,7 @@ def _render_target(
         review_credit = review.get("cast_credit")
         if review_role:
             role_text = (
-                f"{review_role['display_name']} ({review_role['scope_label']}) · "
+                f"{review_role['display_name']} · "
                 f"{review['role_id']}"
             )
         else:
@@ -3352,8 +4141,11 @@ def _render_target(
     else:
         workspace_html = text_section_html + proposal_body
 
+    queue_href = "/queue"
+    if target_query:
+        queue_href += "?" + urlencode(target_query)
     body = f"""
-<p><a href="/queue">← К очереди</a></p>
+<p><a href="{queue_href}">← К очереди</a></p>
 <h1><span class="mono">{_esc(clip['target_id'])}</span></h1>
 <div>{''.join(badges)}</div>
 {nav_html}
@@ -3423,10 +4215,13 @@ class AnnotationApplication:
         clip_id: str,
         *,
         target_kind: str | None = None,
+        queue_state: _QueueViewState | None = None,
         notice: str | None = None,
     ) -> str:
         params: dict[str, str] = {}
-        if target_kind:
+        if queue_state is not None:
+            params.update(queue_state.query_params())
+        elif target_kind:
             params["target_kind"] = target_kind
         if notice:
             params["notice"] = notice
@@ -3984,17 +4779,14 @@ class AnnotationApplication:
         if path == "/":
             return self._redirect("/review")
         if path == "/review":
-            target_kind = _target_kind_filter(query.get("target_kind"))
+            state, _filter_error = _parse_queue_state(query, strict=True)
             resume = self.library.review_resume(
-                volume_id=query.get("volume_id") or None,
-                recording_id=query.get("recording_id") or None,
-                target_kind=target_kind,
+                target_kind=state.target_kind,
+                queue_filters=state.filters,
             )
             if resume["clip_id"]:
                 location = f"/targets/{quote(resume['clip_id'])}"
-                redirect_params: dict[str, str] = {}
-                if target_kind:
-                    redirect_params["target_kind"] = target_kind
+                redirect_params = state.query_params()
                 if resume["all_reviewed"]:
                     redirect_params["notice"] = (
                         "Все активные цели проверены. Открыта первая "
@@ -4003,11 +4795,17 @@ class AnnotationApplication:
                 if redirect_params:
                     location += "?" + urlencode(redirect_params)
                 return self._redirect(location)
-            body = (
-                "<h1>Разметка</h1>"
-                '<div class="panel muted">В активной очереди пока нет целей. '
-                'Импортируйте выравнивание на экране <a href="/import">Импорт</a>.</div>'
-            )
+            if state.target_kind or state.filters.active_count:
+                note = (
+                    'По выбранным фильтрам нет активных целей. '
+                    '<a href="/queue">Измените условия в очереди</a>.'
+                )
+            else:
+                note = (
+                    'В активной очереди пока нет целей. '
+                    'Импортируйте выравнивание на экране <a href="/import">Импорт</a>.'
+                )
+            body = f'<h1>Разметка</h1><div class="panel muted">{note}</div>'
             return self._html(_page("Разметка", body))
         if path == "/library":
             return self._html(_render_library(self.library, notice=query.get("notice")))
@@ -4117,17 +4915,19 @@ class AnnotationApplication:
                 )
             return self._json({"items": items, "total": len(items)})
         if path in ("/api/library/queue", "/api/queue"):
-            scope = query.get("scope", "active")
+            state, _filter_error = _parse_queue_state(query, strict=True)
             limit_raw = query.get("limit")
             offset_raw = query.get("offset")
-            limit = int(limit_raw) if limit_raw is not None else 50
-            offset = int(offset_raw) if offset_raw is not None else 0
+            try:
+                limit = int(limit_raw) if limit_raw is not None else 50
+                offset = int(offset_raw) if offset_raw is not None else 0
+            except ValueError as exc:
+                raise AnnotationError("limit and offset must be integers") from exc
             return self._json(
                 self.library.list_queue(
-                    scope=scope,
-                    volume_id=query.get("volume_id") or None,
-                    recording_id=query.get("recording_id") or None,
-                    target_kind=query.get("target_kind") or None,
+                    scope=state.scope,
+                    target_kind=state.target_kind,
+                    filters=state.filters,
                     limit=limit,
                     offset=offset,
                 )
@@ -4177,12 +4977,22 @@ class AnnotationApplication:
             clip_id = path.removeprefix("/api/targets/").removesuffix("/playback.wav")
             return self._playback_wav_response(clip_id, query)
         if path.startswith("/api/targets/"):
-            return self._json(self.library.get_clip(path.removeprefix("/api/targets/")))
+            state, _filter_error = _parse_queue_state(query, strict=True)
+            return self._json(
+                self.library.get_clip(
+                    path.removeprefix("/api/targets/"),
+                    target_kind=state.target_kind,
+                    queue_filters=state.filters,
+                )
+            )
         if path.startswith("/targets/"):
-            view_target_kind = _target_kind_filter(query.get("target_kind"))
+            queue_state, filter_error = _parse_queue_state(query)
+            if filter_error:
+                raise AnnotationError(filter_error)
             detail = self.library.get_clip(
                 path.removeprefix("/targets/"),
-                target_kind=view_target_kind,
+                target_kind=queue_state.target_kind,
+                queue_filters=queue_state.filters,
             )
             restore_proposal = query.get("restore") == "proposal"
             notice = query.get("notice")
@@ -4193,7 +5003,8 @@ class AnnotationApplication:
                     detail,
                     notice=notice,
                     restore_proposal=restore_proposal,
-                    view_target_kind=view_target_kind,
+                    view_target_kind=queue_state.target_kind,
+                    queue_state=queue_state,
                 )
             )
         raise AnnotationNotFoundError(f"route not found: {path}")
@@ -4350,10 +5161,6 @@ class AnnotationApplication:
             return self._json(
                 self.library.create_role(
                     payload.get("name") or payload.get("display_name"),
-                    scope_kind=payload.get("scope_kind"),
-                    volume_id=payload.get("volume_id"),
-                    section_id=payload.get("section_id"),
-                    scene_id=payload.get("scene_id"),
                 )
             )
         if path.startswith("/api/targets/") and path.endswith("/playback-plan"):
@@ -4389,30 +5196,36 @@ class AnnotationApplication:
         if path.startswith("/targets/") and path.endswith("/skip"):
             clip_id = path.removeprefix("/targets/").removesuffix("/skip")
             form = self._parse_form(body)
-            view_target_kind = _target_kind_filter(form.get("view_target_kind"))
+            queue_state = _queue_state_from_form(form)
+            self.library.skip_clip(clip_id)
             next_clip_id = None
             if form.get("after", "next") != "stay":
                 next_clip_id = self.library.next_unreviewed_clip_id(
-                    clip_id, target_kind=view_target_kind
+                    clip_id,
+                    target_kind=queue_state.target_kind,
+                    queue_filters=queue_state.filters,
                 )
-            self.library.skip_clip(clip_id)
             if next_clip_id and next_clip_id != clip_id:
                 return self._redirect(
-                    self._target_path(next_clip_id, target_kind=view_target_kind)
+                    self._target_path(next_clip_id, queue_state=queue_state)
                 )
-            queue_params = {"scope": "active", "notice": "Цель пропущена."}
-            if view_target_kind:
-                queue_params["target_kind"] = view_target_kind
+            queue_params = {"scope": "active"}
+            queue_params.update(queue_state.query_params())
+            queue_params["notice"] = (
+                "Цель пропущена. Дальше нет непроверенных целей по выбранным фильтрам."
+                if queue_state.target_kind or queue_state.filters.active_count
+                else "Цель пропущена."
+            )
             return self._redirect(f"/queue?{urlencode(queue_params)}")
         if path.startswith("/targets/") and path.endswith("/unskip"):
             clip_id = path.removeprefix("/targets/").removesuffix("/unskip")
             form = self._parse_form(body)
-            view_target_kind = _target_kind_filter(form.get("view_target_kind"))
+            queue_state = _queue_state_from_form(form)
             self.library.unskip_clip(clip_id)
             return self._redirect(
                 self._target_path(
                     clip_id,
-                    target_kind=view_target_kind,
+                    queue_state=queue_state,
                     notice="Цель возвращена в очередь.",
                 )
             )
@@ -4426,9 +5239,8 @@ class AnnotationApplication:
             segments: list[dict[str, Any]] | None = None
             start_trimmed: bool | None = None
             end_trimmed: bool | None = None
-            view_target_kind = _target_kind_filter(form.get("view_target_kind"))
+            queue_state = _queue_state_from_form(form)
             try:
-                detail = self.library.get_clip(clip_id)
                 segments = self._segments_from_form(form)
                 start_trimmed = _form_bool(form, "start_trimmed")
                 end_trimmed = _form_bool(form, "end_trimmed")
@@ -4451,18 +5263,7 @@ class AnnotationApplication:
                         display_name = (
                             matched_label["name"] if matched_label else role_key
                         )
-                        scope_kind = (
-                            "story"
-                            if detail["clip"]["volume_id"]
-                            and detail["section"]["section_id"]
-                            else "collection"
-                        )
-                        created_role = self.library.create_role(
-                            display_name,
-                            scope_kind=scope_kind,
-                            volume_id=detail["clip"]["volume_id"],
-                            section_id=detail["section"]["section_id"],
-                        )
+                        created_role = self.library.create_role(display_name)
                         role_id = created_role["role_id"]
                     elif raw_role_choice.startswith("role:"):
                         role_id = raw_role_choice.removeprefix("role:")
@@ -4556,29 +5357,33 @@ class AnnotationApplication:
                         edited_trim_flags=edited_trim_flags,
                         edited_labels=edited_labels,
                         edited_cast_candidates=edited_cast_candidates,
-                        view_target_kind=view_target_kind,
+                        view_target_kind=queue_state.target_kind,
+                        queue_state=queue_state,
                     ),
                     status=400,
                 )
             if form.get("after") == "next":
                 next_clip_id = self.library.next_unreviewed_clip_id(
-                    clip_id, target_kind=view_target_kind
+                    clip_id,
+                    target_kind=queue_state.target_kind,
+                    queue_filters=queue_state.filters,
                 )
                 if next_clip_id and next_clip_id != clip_id:
                     return self._redirect(
-                        self._target_path(next_clip_id, target_kind=view_target_kind)
+                        self._target_path(next_clip_id, queue_state=queue_state)
                     )
-                queue_params = {
-                    "scope": "active",
-                    "notice": "Все доступные цели проверены.",
-                }
-                if view_target_kind:
-                    queue_params["target_kind"] = view_target_kind
+                queue_params = {"scope": "active"}
+                queue_params.update(queue_state.query_params())
+                queue_params["notice"] = (
+                    "Дальше нет непроверенных целей по выбранным фильтрам."
+                    if queue_state.target_kind or queue_state.filters.active_count
+                    else "Все доступные цели проверены."
+                )
                 return self._redirect(f"/queue?{urlencode(queue_params)}")
             return self._redirect(
                 self._target_path(
                     clip_id,
-                    target_kind=view_target_kind,
+                    queue_state=queue_state,
                     notice="Проверка сохранена.",
                 )
             )

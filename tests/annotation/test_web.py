@@ -3,11 +3,12 @@ from __future__ import annotations
 import html
 import io
 import json
+import re
 import tempfile
 import unittest
 import wave
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 from actor_voice_id.annotation import AnnotationLibrary
 from actor_voice_id.annotation.web import AnnotationApplication, _middle_ellipsis_filename
@@ -111,6 +112,60 @@ class AnnotationWebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["count"], 1)  # type: ignore[index]
         return str(data["clip_id"])  # type: ignore[index]
+
+    def _alignment_with_paragraph_p0003_found(self, path: Path) -> Path:
+        rows = alignment_rows(self.audio_a, self.audio_b)
+        for row in rows:
+            if row["target_id"] == "sec-0001-p0003":
+                row.pop("reason", None)
+                row.update(
+                    {
+                        "status": "found",
+                        "segments": [
+                            {
+                                "audio_file": str(self.audio_a),
+                                "start_sec": 0.0,
+                                "end_sec": 0.8,
+                            }
+                        ],
+                        "start_trimmed": False,
+                        "end_trimmed": False,
+                    }
+                )
+        return write_alignment_jsonl(path, rows)
+
+    def _review_form_fields(
+        self,
+        clip_id: str,
+        *,
+        after: str = "stay",
+        filter_params: dict[str, str] | None = None,
+        **overrides: str,
+    ) -> list[tuple[str, str]]:
+        detail = self.library.get_clip(clip_id)
+        fields = [
+            ("segment_count", str(len(detail["current_proposal"]["segments"])))
+        ]
+        for index, segment in enumerate(detail["current_proposal"]["segments"]):
+            fields.extend(
+                [
+                    (f"segment_{index}_source_audio_id", segment["source_audio_id"]),
+                    (f"segment_{index}_start_sec", str(segment["start_sec"])),
+                    (f"segment_{index}_end_sec", str(segment["end_sec"])),
+                ]
+            )
+        fields.extend(
+            [
+                ("start_trimmed", "0"),
+                ("end_trimmed", "0"),
+                ("after", after),
+            ]
+        )
+        for key, value in (filter_params or {}).items():
+            fields.append((f"filter_{key}", value))
+        for key, value in overrides.items():
+            fields.append((key, value))
+        return fields
 
     def _write_sidecar(
         self,
@@ -1032,7 +1087,8 @@ class AnnotationWebTests(unittest.TestCase):
         saved_first = self.library.get_clip(first_id)["review"]
         role_id = saved_first["role_id"]
         self.assertTrue(role_id)
-        self.assertEqual(saved_first["role"]["scope_kind"], "story")
+        self.assertNotIn("scope_kind", saved_first["role"])
+        self.assertNotIn("scope_label", saved_first["role"])
         self.assertEqual(saved_first["actor"]["display_name"], "Анна Петрова")
         self.assertEqual(saved_first["scene_id"], "scene-01")
         self.assertEqual(saved_first["quality_flags"], ["music", "custom_flag"])
@@ -1142,7 +1198,7 @@ class AnnotationWebTests(unittest.TestCase):
             candidates[0]["actor_id"],
         )
 
-    def test_role_api_creates_distinct_scopes_and_returns_directory(self) -> None:
+    def test_role_api_creates_global_role_and_deduplicates_sections(self) -> None:
         status, _ = self._api_import()
         self.assertEqual(status, 200)
         status, story_role = self._json_request(
@@ -1174,17 +1230,33 @@ class AnnotationWebTests(unittest.TestCase):
             {"name": "староста", "scope_kind": "collection"},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(len({story_role["role_id"], scene_role["role_id"], collection_role["role_id"]}), 3)  # type: ignore[index]
+        self.assertTrue(story_role["created"])  # type: ignore[index]
+        self.assertFalse(scene_role["created"])  # type: ignore[index]
+        self.assertFalse(collection_role["created"])  # type: ignore[index]
+        self.assertEqual(
+            len(
+                {
+                    story_role["role_id"],  # type: ignore[index]
+                    scene_role["role_id"],  # type: ignore[index]
+                    collection_role["role_id"],  # type: ignore[index]
+                }
+            ),
+            1,
+        )
+        for role in (story_role, scene_role, collection_role):
+            self.assertNotIn("scope_kind", role)  # type: ignore[operator]
+            self.assertNotIn("scope_label", role)  # type: ignore[operator]
+            self.assertNotIn("section_id", role)  # type: ignore[operator]
 
         status, roles = self._json_request("GET", "/api/roles?q=староста")
         self.assertEqual(status, 200)
-        self.assertEqual(roles["total"], 3)  # type: ignore[index]
-        scopes = {item["role_id"]: item["scope_kind"] for item in roles["items"]}  # type: ignore[index]
-        self.assertEqual(scopes[story_role["role_id"]], "story")  # type: ignore[index]
-        self.assertEqual(scopes[scene_role["role_id"]], "scene")  # type: ignore[index]
-        self.assertEqual(scopes[collection_role["role_id"]], "collection")  # type: ignore[index]
+        self.assertEqual(roles["total"], 1)  # type: ignore[index]
+        only_role = roles["items"][0]  # type: ignore[index]
+        self.assertEqual(only_role["role_id"], story_role["role_id"])  # type: ignore[index]
+        self.assertNotIn("scope_kind", only_role)
+        self.assertNotIn("scope_label", only_role)
 
-    def test_cast_role_suggestion_creates_scoped_role_on_save(self) -> None:
+    def test_cast_role_suggestion_reuses_global_role_on_save(self) -> None:
         status, _ = self._api_import()
         self.assertEqual(status, 200)
         status, _ = self._json_request(
@@ -1225,10 +1297,13 @@ class AnnotationWebTests(unittest.TestCase):
         self.assertEqual(status, 303)
         review = self.library.get_clip(clip_id)["review"]
         self.assertEqual(review["role"]["display_name"], "матрос")
-        self.assertEqual(review["role"]["scope_kind"], "story")
-        self.assertEqual(review["role"]["volume_id"], "vol-1")
-        self.assertEqual(review["role"]["section_id"], "sec-0001")
+        self.assertNotIn("scope_kind", review["role"])
+        self.assertNotIn("scope_label", review["role"])
         self.assertEqual(review["actor_id"], "")
+        self.assertEqual(
+            [item["role_id"] for item in self.library.list_roles(query="матрос")],
+            [review["role_id"]],
+        )
 
     def test_sidebar_comboboxes_are_separate_and_have_no_manual_role_creation(self) -> None:
         status, _ = self._api_import()
@@ -1297,6 +1372,577 @@ class AnnotationWebTests(unittest.TestCase):
         self.assertIn("roleActorIds", updated_text)
         self.assertIn("visibleRoleItems", updated_text)
         self.assertIn("visibleActorItems", updated_text)
+
+    def test_advanced_queue_panel_counts_reset_and_validation(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+
+        status, _, raw_html = self._request("GET", "/queue")
+        self.assertEqual(status, 200)
+        fresh = raw_html.decode("utf-8")
+        self.assertIn(
+            '<details class="advanced-filters" id="advanced-filters">',
+            fresh,
+        )
+        self.assertNotIn('id="advanced-filters" open', fresh)
+        self.assertIn('id="active-advanced-filter-count">Активно: 0</span>', fresh)
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>3</strong></p>', fresh
+        )
+        self.assertLess(
+            fresh.index('id="target_kind"'),
+            fresh.index('id="advanced-filters"'),
+        )
+        for control in (
+            'name="duration_min"',
+            'name="duration_max"',
+            'name="actor_id"',
+            'name="role_id"',
+            'name="story_id"',
+            'name="recording_id"',
+            'name="source_audio_id"',
+            'name="review_state"',
+            'name="label_completeness"',
+            'name="quality_flag"',
+            'name="start_trimmed"',
+            'name="end_trimmed"',
+            'name="cross_file"',
+            "Дополнительные фильтры",
+            "Применить",
+            "Сбросить",
+        ):
+            self.assertIn(control, fresh)
+
+        active_filters = {
+            "scope": "reviewed",
+            "target_kind": "direct_speech",
+            "duration_min": "1.6",
+            "duration_max": "1.6",
+        }
+        status, _, open_html = self._request(
+            "GET", "/queue?" + urlencode({**active_filters, "advanced": "1"})
+        )
+        self.assertEqual(status, 200)
+        open_text = open_html.decode("utf-8")
+        self.assertIn(
+            '<details class="advanced-filters" id="advanced-filters" open>',
+            open_text,
+        )
+        self.assertIn('id="active-advanced-filter-count">Активно: 1</span>', open_text)
+        reset_match = re.search(
+            r'<a class="button secondary" href="(/queue\?[^"]+)">Сбросить</a>',
+            open_text,
+        )
+        self.assertIsNotNone(reset_match)
+        reset_query = parse_qs(
+            urlparse(html.unescape(reset_match.group(1))).query
+        )
+        self.assertEqual(reset_query.get("scope"), ["reviewed"])
+        self.assertEqual(reset_query.get("target_kind"), ["direct_speech"])
+        self.assertNotIn("duration_min", reset_query)
+        self.assertNotIn("duration_max", reset_query)
+        self.assertNotIn("volume_id", reset_query)
+
+        status, _, collapsed_html = self._request(
+            "GET", "/queue?" + urlencode(active_filters)
+        )
+        self.assertEqual(status, 200)
+        collapsed_text = collapsed_html.decode("utf-8")
+        self.assertNotIn('id="advanced-filters" open', collapsed_text)
+        self.assertIn(
+            'id="active-advanced-filter-count">Активно: 1</span>',
+            collapsed_text,
+        )
+
+        status, _, filtered_html = self._request(
+            "GET",
+            "/queue?"
+            + urlencode(
+                {
+                    "target_kind": "direct_speech",
+                    "duration_min": "1.6",
+                    "duration_max": "1.6",
+                }
+            ),
+        )
+        self.assertEqual(status, 200)
+        filtered_text = filtered_html.decode("utf-8")
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>1</strong></p>',
+            filtered_text,
+        )
+        self.assertIn("sec-0001-p0002-s002", filtered_text)
+        self.assertNotIn("sec-0001-p0002-s001", filtered_text)
+
+        status, _, missing_labels_html = self._request(
+            "GET", "/queue?label_completeness=both_missing"
+        )
+        self.assertEqual(status, 200)
+        missing_labels_text = missing_labels_html.decode("utf-8")
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>3</strong></p>',
+            missing_labels_text,
+        )
+        self.assertIn("sec-0001-p0001", missing_labels_text)
+        status, _, unreviewed_html = self._request(
+            "GET", "/queue?review_state=unreviewed"
+        )
+        self.assertEqual(status, 200)
+        unreviewed_text = unreviewed_html.decode("utf-8")
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>3</strong></p>',
+            unreviewed_text,
+        )
+        self.assertIn(
+            'id="active-advanced-filter-count">Активно: 1</span>',
+            unreviewed_text,
+        )
+        status, _, reviewed_html = self._request(
+            "GET", "/queue?review_state=reviewed"
+        )
+        self.assertEqual(status, 200)
+        reviewed_text = reviewed_html.decode("utf-8")
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>0</strong></p>',
+            reviewed_text,
+        )
+        self.assertIn("Ничего не найдено по выбранным фильтрам", reviewed_text)
+
+        status, _, invalid_number_html = self._request(
+            "GET", "/queue?duration_min=not-a-number"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(
+            "введите конечное неотрицательное число секунд",
+            invalid_number_html.decode("utf-8"),
+        )
+        status, _, invalid_nan_html = self._request(
+            "GET", "/queue?duration_min=nan"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(
+            "значение должно быть конечным неотрицательным числом",
+            invalid_nan_html.decode("utf-8"),
+        )
+        status, _, invalid_order_html = self._request(
+            "GET", "/queue?duration_min=5&duration_max=2"
+        )
+        self.assertEqual(status, 200)
+        invalid_order_text = invalid_order_html.decode("utf-8")
+        self.assertIn(
+            "Минимальная длительность не может быть больше максимальной.",
+            invalid_order_text,
+        )
+        self.assertIn(
+            '<details class="advanced-filters" id="advanced-filters" open>',
+            invalid_order_text,
+        )
+
+        status, api_error = self._json_request(
+            "GET", "/api/queue?duration_min=-1"
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("неотрицательным", api_error["error"])  # type: ignore[index]
+
+        status, _, empty_html = self._request("GET", "/queue?duration_min=999")
+        self.assertEqual(status, 200)
+        empty_text = empty_html.decode("utf-8")
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>0</strong></p>',
+            empty_text,
+        )
+        self.assertIn("Ничего не найдено по выбранным фильтрам", empty_text)
+
+    def test_advanced_queue_combines_filters_across_pages_and_directories(self) -> None:
+        alignment_path = self._alignment_with_paragraph_p0003_found(
+            self.tmp / "alignment-four.jsonl"
+        )
+        status, _ = self._api_import(alignment_path=alignment_path)
+        self.assertEqual(status, 200)
+        status, _ = self._json_request(
+            "POST", "/api/cast/import", {"csv_path": str(self.cast_csv)}
+        )
+        self.assertEqual(status, 200)
+        status, story_role = self._json_request(
+            "POST",
+            "/api/roles",
+            {
+                "name": "староста",
+                "scope_kind": "story",
+                "volume_id": "vol-1",
+                "section_id": "sec-0001",
+            },
+        )
+        self.assertEqual(status, 200)
+        status, scene_role = self._json_request(
+            "POST",
+            "/api/roles",
+            {
+                "name": "матрос",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertNotEqual(story_role["role_id"], scene_role["role_id"])  # type: ignore[index]
+
+        active = self.library.list_queue(scope="active", limit=None)["items"]
+        by_target = {item["target_id"]: item for item in active}
+        paragraph = by_target["sec-0001-p0001"]
+        cross = by_target["sec-0001-p0002-s001"]
+        second = by_target["sec-0001-p0002-s002"]
+        fourth = by_target["sec-0001-p0003"]
+        anna = self.library.list_actors(query="Анна", limit=1)[0]
+
+        def api_queue_total(**params: object) -> int:
+            query = {"scope": "active", "limit": "50"}
+            query.update({key: str(value) for key, value in params.items()})
+            status, data = self._json_request("GET", "/api/queue?" + urlencode(query))
+            self.assertEqual(status, 200)
+            return int(data["total"])  # type: ignore[index]
+
+        self.assertEqual(api_queue_total(label_completeness="both_present"), 0)
+        self.assertEqual(api_queue_total(label_completeness="missing_actor"), 4)
+        self.assertEqual(api_queue_total(label_completeness="both_missing"), 4)
+        self.assertEqual(api_queue_total(review_state="unreviewed"), 4)
+        self.assertEqual(api_queue_total(review_state="reviewed"), 0)
+
+        self.library.save_review(
+            paragraph["clip_id"],
+            actor_id=anna["actor_id"],
+            role_id=story_role["role_id"],  # type: ignore[index]
+            quality_flags=["music"],
+            start_trimmed=True,
+            end_trimmed=False,
+        )
+        self.assertEqual(api_queue_total(review_state="reviewed"), 1)
+        self.assertEqual(api_queue_total(review_state="unreviewed"), 3)
+        self.assertEqual(api_queue_total(label_completeness="both_missing"), 3)
+        self.library.save_review(
+            cross["clip_id"],
+            actor_id=anna["actor_id"],
+            role_id="",
+            quality_flags=["music", "strong_effects"],
+            start_trimmed=False,
+            end_trimmed=True,
+        )
+        self.library.save_review(
+            second["clip_id"],
+            actor_id="",
+            role_id=scene_role["role_id"],  # type: ignore[index]
+            start_trimmed=False,
+            end_trimmed=False,
+        )
+        self.library.save_review(
+            fourth["clip_id"],
+            actor_id="",
+            role_id="",
+            start_trimmed=False,
+            end_trimmed=False,
+        )
+
+        def queue_targets(**params: object) -> list[str]:
+            query = {"scope": "active", "limit": "50"}
+            query.update({key: str(value) for key, value in params.items()})
+            status, data = self._json_request("GET", "/api/queue?" + urlencode(query))
+            self.assertEqual(status, 200)
+            return [item["target_id"] for item in data["items"]]  # type: ignore[index]
+
+        self.assertEqual(
+            queue_targets(actor_id=anna["actor_id"]),
+            ["sec-0001-p0001", "sec-0001-p0002-s001"],
+        )
+        self.assertEqual(
+            queue_targets(role_id=story_role["role_id"]),  # type: ignore[index]
+            ["sec-0001-p0001"],
+        )
+        self.assertEqual(
+            queue_targets(role_id=scene_role["role_id"]),  # type: ignore[index]
+            ["sec-0001-p0002-s002"],
+        )
+        self.assertEqual(
+            queue_targets(label_completeness="both_present"),
+            ["sec-0001-p0001"],
+        )
+        self.assertEqual(
+            queue_targets(label_completeness="missing_actor"),
+            ["sec-0001-p0002-s002", "sec-0001-p0003"],
+        )
+        self.assertEqual(
+            queue_targets(label_completeness="missing_role"),
+            ["sec-0001-p0002-s001", "sec-0001-p0003"],
+        )
+        self.assertEqual(
+            queue_targets(label_completeness="both_missing"),
+            ["sec-0001-p0003"],
+        )
+        self.assertEqual(
+            queue_targets(review_state="reviewed"),
+            [
+                "sec-0001-p0001",
+                "sec-0001-p0002-s001",
+                "sec-0001-p0002-s002",
+                "sec-0001-p0003",
+            ],
+        )
+        self.assertEqual(queue_targets(review_state="unreviewed"), [])
+        self.assertEqual(
+            queue_targets(quality_flag="music"),
+            ["sec-0001-p0001", "sec-0001-p0002-s001"],
+        )
+        self.assertEqual(queue_targets(start_trimmed=1), ["sec-0001-p0001"])
+        self.assertEqual(
+            queue_targets(start_trimmed=0),
+            ["sec-0001-p0002-s001", "sec-0001-p0002-s002", "sec-0001-p0003"],
+        )
+        self.assertEqual(queue_targets(end_trimmed=1), ["sec-0001-p0002-s001"])
+        self.assertEqual(queue_targets(cross_file=1), ["sec-0001-p0002-s001"])
+        self.assertEqual(
+            queue_targets(actor_id=anna["actor_id"], end_trimmed=0),
+            ["sec-0001-p0001"],
+        )
+
+        page_path = "/queue?" + urlencode(
+            {"duration_min": "1.5", "duration_max": "1.6", "limit": "1"}
+        )
+        status, _, page_one_html = self._request("GET", page_path)
+        self.assertEqual(status, 200)
+        page_one = page_one_html.decode("utf-8")
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>2</strong></p>',
+            page_one,
+        )
+        self.assertIn("sec-0001-p0001", page_one)
+        self.assertNotIn("sec-0001-p0002-s002", page_one)
+        next_link = re.search(
+            r'<a class="button secondary" href="(/queue\?[^"]+)">Вперёд →</a>',
+            page_one,
+        )
+        self.assertIsNotNone(next_link)
+        next_url = html.unescape(next_link.group(1))
+        next_query = parse_qs(urlparse(next_url).query)
+        self.assertEqual(next_query.get("duration_min"), ["1.5"])
+        self.assertEqual(next_query.get("duration_max"), ["1.6"])
+        self.assertEqual(next_query.get("offset"), ["1"])
+        self.assertEqual(next_query.get("limit"), ["1"])
+
+        status, _, page_two_html = self._request("GET", next_url)
+        self.assertEqual(status, 200)
+        page_two = page_two_html.decode("utf-8")
+        self.assertIn("sec-0001-p0002-s002", page_two)
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>2</strong></p>',
+            page_two,
+        )
+
+        status, _, directory_html = self._request(
+            "GET",
+            "/queue?" + urlencode({"role_id": story_role["role_id"]}),  # type: ignore[index]
+        )
+        self.assertEqual(status, 200)
+        directory_text = directory_html.decode("utf-8")
+        self.assertIn(story_role["role_id"], directory_text)  # type: ignore[index]
+        self.assertIn(scene_role["role_id"], directory_text)  # type: ignore[index]
+        self.assertIn("Сохранённая роль", directory_text)
+        self.assertIn("Анна Петрова", directory_text)
+        self.assertIn("part-a.mp3", directory_text)
+        self.assertIn("part-b.mp3", directory_text)
+        scope_link = re.search(
+            r'<a class="button secondary active" href="(/queue\?[^"]+)">Активная</a>',
+            directory_text,
+        )
+        self.assertIsNotNone(scope_link)
+        self.assertEqual(
+            parse_qs(urlparse(html.unescape(scope_link.group(1))).query).get(
+                "role_id"
+            ),
+            [story_role["role_id"]],  # type: ignore[index]
+        )
+
+    def test_target_navigation_and_save_next_preserve_advanced_filters(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        active = self.library.list_queue(scope="active", limit=None)["items"]
+        by_target = {item["target_id"]: item for item in active}
+        paragraph = by_target["sec-0001-p0001"]
+        cross = by_target["sec-0001-p0002-s001"]
+        second = by_target["sec-0001-p0002-s002"]
+        filters = {"duration_min": "1.5", "duration_max": "1.6"}
+
+        queue_path = "/queue?" + urlencode({**filters, "limit": "1"})
+        status, _, page_one_html = self._request("GET", queue_path)
+        self.assertEqual(status, 200)
+        page_one = page_one_html.decode("utf-8")
+        self.assertIn(
+            'id="queue-match-count">Совпадений: <strong>2</strong></p>',
+            page_one,
+        )
+        target_link = re.search(
+            rf'<a class="mono" href="(/targets/{paragraph["clip_id"]}[^"]*)"',
+            page_one,
+        )
+        self.assertIsNotNone(target_link)
+        target_url = html.unescape(target_link.group(1))
+        target_query = parse_qs(urlparse(target_url).query)
+        self.assertEqual(target_query.get("duration_min"), ["1.5"])
+        self.assertEqual(target_query.get("duration_max"), ["1.6"])
+
+        status, _, target_html = self._request("GET", target_url)
+        self.assertEqual(status, 200)
+        target_text = target_html.decode("utf-8")
+        self.assertIn("Позиция 1 из 2", target_text)
+        self.assertIn('name="filter_duration_min" value="1.5"', target_text)
+        self.assertIn('name="filter_duration_max" value="1.6"', target_text)
+        next_target_link = re.search(
+            rf'<a class="button secondary" href="(/targets/{second["clip_id"]}[^"]*)">Следующая →</a>',
+            target_text,
+        )
+        self.assertIsNotNone(next_target_link)
+        next_target_query = parse_qs(
+            urlparse(html.unescape(next_target_link.group(1))).query
+        )
+        self.assertEqual(next_target_query.get("duration_min"), ["1.5"])
+        self.assertEqual(next_target_query.get("duration_max"), ["1.6"])
+
+        fields = self._review_form_fields(
+            paragraph["clip_id"],
+            after="next",
+            filter_params=filters,
+            segment_0_start_sec="0.0",
+            segment_0_end_sec="3.0",
+        )
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{paragraph['clip_id']}/review",
+            body=urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        location = headers["Location"]
+        parsed_location = urlparse(location)
+        self.assertEqual(
+            parsed_location.path,
+            f"/targets/{second['clip_id']}",
+        )
+        location_query = parse_qs(parsed_location.query)
+        self.assertEqual(location_query.get("duration_min"), ["1.5"])
+        self.assertEqual(location_query.get("duration_max"), ["1.6"])
+        self.assertNotEqual(parsed_location.path, f"/targets/{cross['clip_id']}")
+
+        second_fields = self._review_form_fields(
+            second["clip_id"],
+            after="next",
+            filter_params=filters,
+        )
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{second['clip_id']}/review",
+            body=urlencode(second_fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        queue_location = urlparse(headers["Location"])
+        self.assertEqual(queue_location.path, "/queue")
+        queue_query = parse_qs(queue_location.query)
+        self.assertEqual(queue_query.get("duration_min"), ["1.5"])
+        self.assertEqual(queue_query.get("duration_max"), ["1.6"])
+        self.assertEqual(queue_query.get("scope"), ["active"])
+        self.assertIn(
+            "Дальше нет непроверенных целей по выбранным фильтрам",
+            queue_query.get("notice", [""])[0],
+        )
+
+        status, headers, _ = self._request(
+            "GET", "/review?" + urlencode(filters)
+        )
+        self.assertEqual(status, 303)
+        review_location = urlparse(headers["Location"])
+        self.assertEqual(review_location.path, f"/targets/{second['clip_id']}")
+        review_query = parse_qs(review_location.query)
+        self.assertEqual(review_query.get("duration_min"), ["1.5"])
+        self.assertEqual(review_query.get("duration_max"), ["1.6"])
+        self.assertIn("Все активные цели проверены", review_query["notice"][0])
+
+    def test_target_actor_first_cast_verification_and_paragraph_label_carryover(self) -> None:
+        alignment_path = self._alignment_with_paragraph_p0003_found(
+            self.tmp / "alignment-four.jsonl"
+        )
+        status, _ = self._api_import(alignment_path=alignment_path)
+        self.assertEqual(status, 200)
+        status, _ = self._json_request(
+            "POST", "/api/cast/import", {"csv_path": str(self.cast_csv)}
+        )
+        self.assertEqual(status, 200)
+        actor = self.library.list_actors(query="Анна", limit=1)[0]
+        role = self.library.create_role(
+            "матрос",
+            scope_kind="story",
+            volume_id="vol-1",
+            section_id="sec-0001",
+        )
+        credit = self.library.cast_candidates(role_id=role["role_id"], limit=None)[0]
+        first_id = self._resolve("sec-0001-p0001")
+        self.library.save_review(
+            first_id,
+            actor_id=actor["actor_id"],
+            role_id=role["role_id"],
+            cast_credit_id=credit["cast_credit_id"],
+        )
+
+        fourth_id = self._resolve("sec-0001-p0003")
+        status, _, fourth_html = self._request("GET", f"/targets/{fourth_id}")
+        self.assertEqual(status, 200)
+        fourth_text = fourth_html.decode("utf-8")
+        self.assertIn(
+            f'id="actor-value" name="actor_id" form="boundary-form" value="{actor["actor_id"]}"',
+            fourth_text,
+        )
+        self.assertIn(
+            f'id="role-value" name="role_id" form="boundary-form" value="role:{role["role_id"]}"',
+            fourth_text,
+        )
+        self.assertIn(
+            f'value="{credit["cast_credit_id"]}" form="boundary-form"',
+            fourth_text,
+        )
+        self.assertIn("перенесены из предыдущего абзаца", fourth_text)
+        self.assertIn("preferredActorId", fourth_text)
+        self.assertIn("function uniqueActorCandidate", fourth_text)
+        self.assertIn("byActor.size === 1", fourth_text)
+        self.assertIn("let autoCandidate", fourth_text)
+        self.assertIn(
+            "renderCandidateList(items, undefined, preferredActorId)",
+            fourth_text,
+        )
+        self.assertIn(": uniqueActorCandidate(candidateItems)", fourth_text)
+        self.assertIn("Актёр подтверждён по касту", fourth_text)
+
+        fields = self._review_form_fields(
+            fourth_id,
+            after="stay",
+            actor_id=actor["actor_id"],
+            role_id=f"role:{role['role_id']}",
+            cast_credit_id=credit["cast_credit_id"],
+        )
+        status, _, _ = self._request(
+            "POST",
+            f"/targets/{fourth_id}/review",
+            body=urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        saved = self.library.get_clip(fourth_id)["review"]
+        self.assertEqual(saved["actor_id"], actor["actor_id"])
+        self.assertEqual(saved["role_id"], role["role_id"])
+        self.assertEqual(saved["cast_credit_id"], credit["cast_credit_id"])
+
+        direct_id = self._resolve("sec-0001-p0002-s001")
+        status, _, direct_html = self._request("GET", f"/targets/{direct_id}")
+        self.assertEqual(status, 200)
+        direct_text = direct_html.decode("utf-8")
+        self.assertNotIn("перенесены из предыдущего абзаца", direct_text)
+        self.assertIn(
+            'id="actor-value" name="actor_id" form="boundary-form" value=""',
+            direct_text,
+        )
 
     def test_availability_column_hidden_for_available_sources(self) -> None:
         status, _ = self._api_import()
