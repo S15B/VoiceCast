@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import html
+import io
 import json
 import math
 import re
@@ -16,9 +17,24 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
+from ..artifacts import write_json
 from .library import AnnotationLibrary
-from .models import AnnotationError, AnnotationImportError, AnnotationNotFoundError
+from .models import (
+    AnnotationError,
+    AnnotationImportError,
+    AnnotationNotFoundError,
+    canonical_json,
+    sha256_text,
+    utc_now,
+    validate_identifier,
+)
 from .playback import DEFAULT_CONTEXT_SECONDS, MAX_CONTEXT_SECONDS, render_playback_wav
+from .preparation import (
+    PreparationPipeline,
+    default_model_cache_dir,
+    suggest_audio_groups,
+)
+from .uploads import MultipartFile, MultipartForm, parse_multipart_stream
 
 
 def _esc(value: Any) -> str:
@@ -79,6 +95,50 @@ def _format_seconds(value: Any) -> str:
         return f"{float(value):.3f} s"
     except (TypeError, ValueError):
         return str(value)
+
+
+def _format_bytes(value: Any) -> str:
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return "?"
+    if size >= 1024 ** 3:
+        return f"{size / 1024 ** 3:.2f} ГБ"
+    if size >= 1024 ** 2:
+        return f"{size / 1024 ** 2:.1f} МБ"
+    if size >= 1024:
+        return f"{size / 1024:.0f} КБ"
+    return f"{size:.0f} Б"
+
+
+_PREPARATION_PHASE_LABELS = {
+    "planned": "Подготовка окон распознавания",
+    "source_hashing": "Хеширование исходного MP3",
+    "source_probing": "Проверка аудиофайла",
+    "model_cache_check": "Проверка локального кэша модели",
+    "model_cache_reused": "Используется существующий кэш модели",
+    "model_resolving": "Поиск модели",
+    "model_download_started": "Начинается загрузка модели",
+    "model_download": "Загрузка модели",
+    "model_download_complete": "Модель загружена",
+    "model_loading": "Загрузка модели в память",
+    "model_resolved": "Модель найдена",
+    "model_ready": "Модель готова",
+    "cache_ready": "Проверка кэша ASR",
+    "window_started": "Распознавание окна",
+    "window_completed": "Распознавание окна",
+    "reconciling": "Объединение окон ASR",
+    "part_completed": "Часть распознана",
+    "starting": "Подготовка выравнивания",
+    "loading_book": "Загрузка книги",
+    "loading_asr": "Загрузка ASR",
+    "targets_selected": "Подбор целей",
+    "streams_aligned": "Выравнивание текста",
+    "evaluating_targets": "Оценка целей",
+    "writing": "Запись результата",
+    "completed": "Завершено",
+    "failed": "Ошибка",
+}
 
 
 def _badge(label: str, kind: str = "neutral") -> str:
@@ -217,6 +277,8 @@ mark { background: #ffe28a; color: inherit; padding: 0.02em 0.1em; border-radius
 .segment-editor input[type=number] { width: 8.5rem; }
 .segment-editor td { vertical-align: middle; }
 .segment-editor .source-meta { color: var(--muted); font-size: 0.82rem; }
+.segments .filename { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.segments .source-meta { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .playback-controls { display: flex; gap: 0.6rem; align-items: end; flex-wrap: wrap; margin: 0.9rem 0; }
 .playback-controls .field { max-width: 12rem; }
 .meta-flags { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin: 0.8rem 0; }
@@ -264,6 +326,24 @@ mark { background: #ffe28a; color: inherit; padding: 0.02em 0.1em; border-radius
 .quality-grid label { display: inline-flex; gap: 0.35rem; align-items: center; }
 .cast-stats { display: flex; gap: 0.65rem; flex-wrap: wrap; margin: 0.7rem 0; }
 .disabled-button { opacity: 0.55; pointer-events: none; }
+.upload-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0.85rem; }
+.upload-grid .panel { margin: 0; }
+.file-list { margin: 0.5rem 0 0; padding-left: 1.2rem; }
+.file-list li { margin: 0.2rem 0; }
+.order-input { width: 4.5rem; }
+.section-checks { display: grid; gap: 0.4rem; margin: 0.5rem 0; }
+.section-check { display: grid; grid-template-columns: auto 1fr; gap: 0.45rem; align-items: start; padding: 0.35rem 0.45rem; border: 1px solid var(--line); border-radius: 7px; background: #fff; }
+.section-check input { margin-top: 0.25rem; }
+.section-check .meta { color: var(--muted); font-size: 0.84rem; }
+.group-box { border: 1px solid var(--line); border-radius: 9px; padding: 0.7rem; margin: 0.6rem 0; background: #fffdf8; }
+.group-box.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.progress-track { width: 100%; height: 14px; border-radius: 999px; background: #e6dfd2; overflow: hidden; margin: 0.6rem 0; }
+.progress-bar { height: 100%; background: var(--accent); transition: width 0.3s ease; }
+.progress-bar.indeterminate { width: 35% !important; background: repeating-linear-gradient(120deg, var(--accent), var(--accent) 10px, #3d7f73 10px, #3d7f73 20px); animation: prep-indeterminate 1.2s linear infinite; }
+@keyframes prep-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(320%); } }
+.summary-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 0.65rem; margin: 0.8rem 0; }
+.summary-cards .stat { padding: 0.65rem; }
+.summary-cards .value { font-size: 1.35rem; }
 @media (max-width: 900px) {
   .review-workspace { grid-template-columns: 1fr; }
   .review-sidebar { position: static; }
@@ -300,6 +380,7 @@ def _page(
     <div class="wrap">
       <a class="brand" href="/library">Actor Voice Annotation</a>
       <a href="/library">Библиотека</a>
+      <a href="/prepare">Подготовка</a>
       <a href="/review">Разметка</a>
       <a href="/queue">Очередь</a>
       <a href="/cast">Каст</a>
@@ -471,6 +552,7 @@ def _render_library(library: AnnotationLibrary, notice: str | None = None) -> by
 <p class="muted">Рабочий каталог: <span class="mono">{_esc(summary['workspace'])}</span> ·
 манифесты: <span class="mono">{_esc(summary['manifests_dir'])}</span></p>
 <p><a class="button" href="/review">Продолжить разметку</a>
+<a class="button secondary" href="/prepare">Подготовка записи</a>
 <a class="button secondary" href="/import">Импортировать выравнивание</a>
 <a class="button secondary" href="/cast">Справочник каста</a>
 <a class="button secondary" href="/queue">Открыть очередь</a></p>
@@ -690,6 +772,830 @@ def _render_import_form(
     return _page("Импорт", body, error=error)
 
 
+def _safe_upload_filename(value: str) -> str:
+    normalized = str(value).replace("\\", "/")
+    name = Path(normalized).name
+    name = "".join(
+        character
+        for character in name
+        if character >= " " and character != "\x7f"
+    ).strip()
+    if not name or name in (".", ".."):
+        name = "upload.bin"
+    if len(name) > 180:
+        suffix = Path(name).suffix[:20]
+        name = name[: 180 - len(suffix)] + suffix
+    return name
+
+
+def _middle_ellipsis_filename(value: Any, max_length: int = 28) -> str:
+    """Keep the filename start, extension, and tail while hiding the middle."""
+    raw = str(value or "").replace("\\", "/")
+    name = Path(raw).name if "/" in raw else raw
+    if not name:
+        return ""
+    if len(name) <= max_length:
+        return name
+    suffix = Path(name).suffix
+    if len(suffix) >= max_length - 2:
+        suffix = ""
+    stem = name[: -len(suffix)] if suffix else name
+    available = max_length - len(suffix) - 1
+    if available < 3:
+        return name[: max(1, max_length - 1)] + "…"
+    left = (available + 1) // 2
+    right = available - left
+    if right > 0:
+        return stem[:left] + "…" + stem[-right:] + suffix
+    return stem[:available] + "…" + suffix
+
+
+def _load_audio_batch(library: AnnotationLibrary, batch_id: str) -> dict[str, Any]:
+    batch_id = validate_identifier(batch_id, "batch_id")
+    path = library.workspace / "uploads" / "audio" / "batches" / f"{batch_id}.json"
+    if not path.is_file():
+        raise AnnotationNotFoundError(f"audio upload batch not found: {batch_id}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AnnotationError(f"cannot read audio upload batch {batch_id}: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+        raise AnnotationError(f"audio upload batch is invalid: {batch_id}")
+    return payload
+
+
+def _list_audio_batches(
+    library: AnnotationLibrary,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    directory = library.workspace / "uploads" / "audio" / "batches"
+    if not directory.is_dir():
+        return []
+    paths = sorted(
+        directory.glob("*.json"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )[:limit]
+    batches: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            batches.append(_load_audio_batch(library, path.stem))
+        except AnnotationError:
+            continue
+    batches.sort(key=lambda batch: str(batch.get("created_at") or ""), reverse=True)
+    return batches
+
+
+def _find_batch_for_run(
+    library: AnnotationLibrary,
+    run: dict[str, Any],
+) -> dict[str, Any] | None:
+    run_hashes = {
+        str(part.get("content_sha256"))
+        for part in run.get("parts", [])
+        if part.get("content_sha256")
+    }
+    if not run_hashes:
+        return None
+    for batch in _list_audio_batches(library, limit=200):
+        if str(batch.get("volume_id") or "") != str(run.get("volume_id") or ""):
+            continue
+        batch_hashes = {
+            str(item.get("content_sha256"))
+            for item in batch.get("files", [])
+            if item.get("content_sha256")
+        }
+        if run_hashes.issubset(batch_hashes):
+            return batch
+    return None
+
+
+def _suggest_section_ids_for_group(
+    sections: list[dict[str, Any]],
+    leading_number: int | None,
+) -> list[str]:
+    if leading_number is None:
+        return []
+    by_ordinal = {int(section["section_ordinal"]): section for section in sections}
+    chosen: set[str] = set()
+    if leading_number == 1:
+        chosen.update(
+            section["section_id"]
+            for section in sections
+            if section.get("section_kind") == "prologue"
+        )
+    story_ordinal = 2 * leading_number
+    if story_ordinal in by_ordinal:
+        chosen.add(by_ordinal[story_ordinal]["section_id"])
+    following = by_ordinal.get(story_ordinal + 1)
+    if following is not None and following.get("section_kind") == "interlude":
+        chosen.add(following["section_id"])
+    return [
+        section["section_id"]
+        for section in sorted(sections, key=lambda item: item["section_ordinal"])
+        if section["section_id"] in chosen
+    ]
+
+
+def _render_preparation(
+    library: AnnotationLibrary,
+    query: dict[str, str],
+    *,
+    values: dict[str, Any] | None = None,
+    error: str | None = None,
+    notice: str | None = None,
+) -> bytes:
+    values = dict(values or {})
+    summary = library.summary()
+    volumes = summary["volumes"]
+    all_sections = library.list_sections()
+    selected_volume_id = values.get("volume_id") or query.get("volume_id") or ""
+    if not selected_volume_id and volumes:
+        selected_volume_id = volumes[0]["volume_id"]
+    selected_volume = next(
+        (volume for volume in volumes if volume["volume_id"] == selected_volume_id),
+        None,
+    )
+    if selected_volume is None and selected_volume_id:
+        selected_volume_id = ""
+    sections = [
+        section
+        for section in all_sections
+        if not selected_volume_id or section["volume_id"] == selected_volume_id
+    ]
+    if selected_volume is None and sections:
+        selected_volume_id = sections[0]["volume_id"]
+        selected_volume = next(
+            (volume for volume in volumes if volume["volume_id"] == selected_volume_id),
+            None,
+        )
+        sections = [section for section in all_sections if section["volume_id"] == selected_volume_id]
+
+    default_volume_number = (
+        selected_volume["display_number"] if selected_volume is not None else 1
+    )
+    volume_number_value = str(
+        values.get("volume_number") or query.get("volume_number") or default_volume_number
+    )
+    volume_options = "".join(
+        f'<option value="{number}"'
+        f'{" selected" if str(number) == volume_number_value else ""}>{number}</option>'
+        for number in range(1, 7)
+    )
+    existing_volume_options = "".join(
+        f'<option value="{_esc(volume["volume_id"])}"'
+        f'{" selected" if volume["volume_id"] == selected_volume_id else ""}>'
+        f'{_esc(volume["display_number"])} · {_esc(volume["title"])}</option>'
+        for volume in volumes
+    )
+    volume_rows = "".join(
+        "<tr>"
+        f"<td>{_esc(volume['display_number'])}</td>"
+        f'<td class="mono"><a href="/prepare?volume_id={quote(volume["volume_id"])}">{_esc(volume["volume_id"])}</a></td>'
+        f"<td>{_esc(volume['title'])}</td>"
+        f"<td>{_esc(volume['targets'])}</td>"
+        "</tr>"
+        for volume in volumes
+    )
+    volumes_table = (
+        "<table><thead><tr><th>№</th><th>Volume ID</th><th>Название</th><th>Целей</th></tr></thead>"
+        f"<tbody>{volume_rows}</tbody></table>"
+        if volume_rows
+        else '<p class="muted">Тома ещё не загружены.</p>'
+    )
+    section_rows = "".join(
+        "<tr>"
+        f"<td>{_esc(section['section_ordinal'])}</td>"
+        f"<td class=\"mono\">{_esc(section['section_id'])}</td>"
+        f"<td>{_esc(section['section_kind'] or '—')}</td>"
+        f"<td>{_esc(section['title'] or '—')}</td>"
+        f"<td>{_esc(section['paragraph_count'])}</td>"
+        f"<td>{_esc(section['target_count'])}</td>"
+        f"<td class=\"mono muted\">{_esc(section['text_revision'])}</td>"
+        "</tr>"
+        for section in sections
+    )
+    sections_table = (
+        "<table><thead><tr><th>Ordinal</th><th>Section ID</th><th>Тип</th><th>Название</th>"
+        "<th>Абзацев</th><th>Целей</th><th>Текст</th></tr></thead>"
+        f"<tbody>{section_rows}</tbody></table>"
+        if section_rows
+        else '<p class="muted">У выбранного тома пока нет разделов. Загрузите FB2 или ZIP выше.</p>'
+    )
+
+    runs = library.list_preparation_runs(limit=20)
+    run_rows = "".join(
+        "<tr>"
+        f'<td class="mono"><a href="/prepare/runs/{quote(run["run_id"])}">{_esc(run["run_id"])}</a></td>'
+        f"<td>{_esc(run['recording_title'])}</td>"
+        f"<td>{_esc(run['volume_number'])}</td>"
+        f"<td>{_esc(', '.join(run['selected_section_ids']) or '—')}</td>"
+        f"<td>{_badge(run['status'], 'ok' if run['status'] == 'completed' else ('bad' if run['status'] == 'failed' else 'info'))}"
+        f"<div class=\"muted\">{_esc(run['stage'])}</div></td>"
+        f"<td class=\"mono\">{_esc(run['updated_at'])}</td>"
+        "</tr>"
+        for run in runs
+    )
+    runs_table = (
+        "<table><thead><tr><th>Run</th><th>Запись</th><th>Том</th><th>Разделы</th>"
+        "<th>Статус</th><th>Обновлён</th></tr></thead>"
+        f"<tbody>{run_rows}</tbody></table>"
+        if run_rows
+        else '<p class="muted">Запусков подготовки пока нет.</p>'
+    )
+
+    run_by_part_signature: dict[tuple[str, ...], dict[str, Any]] = {}
+    for run in library.list_preparation_runs(limit=200):
+        signature = tuple(
+            sorted(
+                str(part.get("content_sha256") or part.get("file_name") or "")
+                for part in run.get("parts", [])
+            )
+        )
+        run_by_part_signature.setdefault(signature, run)
+    volume_by_id = {volume["volume_id"]: volume for volume in volumes}
+    uploaded_group_rows: list[str] = []
+    for batch in _list_audio_batches(library, limit=50):
+        batch_volume_id = str(batch.get("volume_id") or "")
+        batch_volume = volume_by_id.get(batch_volume_id)
+        try:
+            batch_groups = suggest_audio_groups(
+                [str(item["path"]) for item in batch.get("files", [])]
+            )["groups"]
+        except AnnotationError as exc:
+            uploaded_group_rows.append(
+                "<tr>"
+                f"<td>{_esc(batch_volume['display_number'] if batch_volume else batch_volume_id)}</td>"
+                f"<td class=\"mono\">{_esc(batch.get('batch_id'))}</td>"
+                f'<td colspan="3"><span class="warning">Не удалось прочитать группу MP3: {_esc(exc)}</span></td>'
+                "</tr>"
+            )
+            continue
+        hashes_by_path = {
+            str(item.get("path")): str(item.get("content_sha256") or item.get("file_name") or "")
+            for item in batch.get("files", [])
+        }
+        for group_index, group in enumerate(batch_groups):
+            signature = tuple(
+                sorted(
+                    hashes_by_path.get(str(part.get("path")), part.get("file_name", ""))
+                    for part in group["parts"]
+                )
+            )
+            matching_run = run_by_part_signature.get(signature)
+            configure_url = "/prepare?" + urlencode(
+                {
+                    "volume_id": batch_volume_id,
+                    "batch": batch.get("batch_id") or "",
+                    "selected_group": str(group_index),
+                }
+            )
+            actions = (
+                f'<a class="button secondary" href="{_esc(configure_url)}">'
+                "Настроить группу</a>"
+            )
+            if matching_run is not None:
+                actions += (
+                    f' <a class="button" href="/prepare/runs/{quote(matching_run["run_id"])}">'
+                    f'Открыть запуск ({_esc(matching_run["status"])})</a>'
+                )
+            uploaded_group_rows.append(
+                "<tr>"
+                f"<td>{_esc(batch_volume['display_number'] if batch_volume else batch_volume_id or '—')}</td>"
+                f"<td class=\"mono\">{_esc(batch.get('created_at') or '—')}"
+                f'<div class="muted">{_esc(batch.get("batch_id") or "")}</div></td>'
+                f"<td><strong>{_esc(group['label'])}</strong></td>"
+                f'<td class="mono">{_esc(", ".join(part["file_name"] for part in group["parts"]))}</td>'
+                f"<td>{actions}</td>"
+                "</tr>"
+            )
+    uploaded_groups_table = (
+        "<table><thead><tr><th>Том</th><th>Загрузка</th><th>Группа</th><th>Части</th><th>Действие</th></tr></thead>"
+        f"<tbody>{''.join(uploaded_group_rows)}</tbody></table>"
+        if uploaded_group_rows
+        else '<p class="muted">Загруженных MP3 пока нет.</p>'
+    )
+
+    confirmation_html = ""
+    batch_id = query.get("batch") or values.get("batch_id") or ""
+    if batch_id:
+        try:
+            batch = _load_audio_batch(library, batch_id)
+            batch_volume_id = str(batch.get("volume_id") or "")
+            if batch_volume_id and batch_volume_id != selected_volume_id:
+                selected_volume_id = batch_volume_id
+                selected_volume = next(
+                    (
+                        volume
+                        for volume in volumes
+                        if volume["volume_id"] == selected_volume_id
+                    ),
+                    None,
+                )
+                sections = [
+                    section
+                    for section in all_sections
+                    if section["volume_id"] == selected_volume_id
+                ]
+            batch_paths = [str(item["path"]) for item in batch["files"]]
+            suggestion = suggest_audio_groups(batch_paths)
+            groups = suggestion["groups"]
+        except AnnotationError as exc:
+            confirmation_html = (
+                f'<div class="error">Не удалось открыть загруженный набор MP3: {_esc(exc)}</div>'
+            )
+            groups = []
+        if groups:
+            selected_group_raw = (
+                str(values.get("selected_group") or "0")
+                if "selected_group" in values
+                else str(query.get("selected_group") or "0")
+            )
+            try:
+                selected_group_index = int(selected_group_raw)
+            except ValueError:
+                selected_group_index = 0
+            selected_group_index = max(0, min(selected_group_index, len(groups) - 1))
+            selected_group = groups[selected_group_index]
+            default_sections = values.get("section_ids")
+            if default_sections is None:
+                default_sections = _suggest_section_ids_for_group(
+                    sections, selected_group.get("leading_number")
+                )
+            checked_sections = set(default_sections or [])
+            group_html_parts: list[str] = []
+            for group_index, group in enumerate(groups):
+                group_default_id = (
+                    f"rec-{group['group_key']}"
+                    if group.get("group_key")
+                    else "rec-1"
+                )
+                group_default_title = f"Запись {group['label']}"
+                group_suggested_sections = _suggest_section_ids_for_group(
+                    sections, group.get("leading_number")
+                )
+                part_rows_html: list[str] = []
+                for part_index, part in enumerate(group["parts"]):
+                    order_value = values.get(f"order_{group_index}_{part_index}", part_index + 1)
+                    part_rows_html.append(
+                        "<tr>"
+                        f'<td><input class="order-input" type="number" min="1" max="{len(group["parts"])}" '
+                        f'name="order_{group_index}_{part_index}" value="{_esc(order_value)}"></td>'
+                        f'<td class="mono">{_esc(part["file_name"])}</td>'
+                        f'<td class="mono muted">{_esc(selected_group["label"]) if group_index == selected_group_index else _esc(group["label"])}</td>'
+                        "</tr>"
+                    )
+                checked = " checked" if group_index == selected_group_index else ""
+                group_html_parts.append(
+                    f'<div class="group-box{" selected" if group_index == selected_group_index else ""}">'
+                    f'<label><input type="radio" name="selected_group" value="{group_index}"{checked} '
+                    f'data-recording-id="{_esc(group_default_id)}" '
+                    f'data-recording-title="{_esc(group_default_title)}" '
+                    f'data-suggested-sections="{_esc(json.dumps(group_suggested_sections, ensure_ascii=False))}"> '
+                    f'<strong>{_esc(group["label"])}</strong> '
+                    f'<span class="muted">({len(group["parts"])} част.)</span></label>'
+                    '<table><thead><tr><th>Порядок</th><th>Файл</th><th>Группа</th></tr></thead>'
+                    f'<tbody>{"".join(part_rows_html)}</tbody></table>'
+                    '</div>'
+                )
+            section_checks_html = "".join(
+                '<label class="section-check">'
+                f'<input type="checkbox" name="section_ids" value="{_esc(section["section_id"])}"'
+                f'{" checked" if section["section_id"] in checked_sections else ""}>'
+                '<span>'
+                f'<strong>{_esc(section["section_ordinal"])} · {_esc(section["section_id"])} · {_esc(section["title"] or section["section_kind"] or "Без названия")}</strong>'
+                f'<span class="meta">{_esc(section["section_kind"] or "—")} · абзацев: {_esc(section["paragraph_count"])} · целей: {_esc(section["target_count"])}</span>'
+                '</span>'
+                '</label>'
+                for section in sorted(sections, key=lambda item: item["section_ordinal"])
+            )
+            recording_id_default = values.get("recording_id") or (
+                f"rec-{selected_group['group_key']}"
+                if selected_group.get("group_key")
+                else "rec-1"
+            )
+            recording_title_default = values.get("recording_title") or (
+                f"Запись {selected_group['label']}"
+            )
+            workspace_default = (library.workspace / "asr" / "cache").resolve()
+            model_cache_default = default_model_cache_dir(
+                str(values.get("model_selector") or "base"),
+                str(values.get("model_revision") or "main"),
+                library.workspace,
+            )
+            confirmation_html = f"""
+<div class="panel" id="confirm-recording">
+  <h2>Подтверждение записи</h2>
+  <p class="muted">Файлы сохранены в WSL: <span class="mono">{_esc(library.workspace)}</span>.
+  Выберите одну группу, подтвердите числовой порядок частей и отметьте разделы, которые покрывает запись.
+  Одна запись может включать рассказ вместе с прологом или интерлюдией.</p>
+  <form class="stack" method="post" action="/prepare/confirm">
+    <input type="hidden" name="batch_id" value="{_esc(batch_id)}">
+    <input type="hidden" name="volume_id" value="{_esc(selected_volume_id)}">
+    <div class="two-col">
+      <div class="field">
+        <label for="prep-recording-id">Recording ID</label>
+        <input id="prep-recording-id" type="text" name="recording_id" required value="{_esc(recording_id_default)}">
+      </div>
+      <div class="field">
+        <label for="prep-recording-title">Название записи</label>
+        <input id="prep-recording-title" type="text" name="recording_title" value="{_esc(recording_title_default)}">
+      </div>
+    </div>
+    <h3>Предложенные группы MP3</h3>
+    {''.join(group_html_parts)}
+    <h3>Разделы записи</h3>
+    <p class="muted">Порядок разделов задаётся номером тома и section ordinal. Предлагаемая привязка основана на ведущем номере группы; проверьте её перед запуском.</p>
+    <div class="section-checks">{section_checks_html}</div>
+    <details class="sidebar-details">
+      <summary>Параметры распознавания и кэши</summary>
+      <div class="two-col">
+        <div class="field"><label for="prep-model">Модель</label><select id="prep-model" name="model_selector">
+          <option value="base"{" selected" if values.get("model_selector", "base") == "base" else ""}>base</option>
+          <option value="small"{" selected" if values.get("model_selector") == "small" else ""}>small</option>
+        </select></div>
+        <div class="field"><label for="prep-model-revision">Ревизия модели</label><input id="prep-model-revision" type="text" name="model_revision" value="{_esc(values.get('model_revision', 'main'))}"></div>
+        <div class="field"><label for="prep-threads">CPU threads</label><input id="prep-threads" type="number" name="cpu_threads" min="1" max="8" value="{_esc(values.get('cpu_threads', '4'))}"></div>
+        <div class="field"><label for="prep-window">Окно, с</label><input id="prep-window" type="number" step="0.1" name="window_seconds" value="{_esc(values.get('window_seconds', '30'))}"></div>
+        <div class="field"><label for="prep-overlap">Перекрытие, с</label><input id="prep-overlap" type="number" step="0.1" name="overlap_seconds" value="{_esc(values.get('overlap_seconds', '5'))}"></div>
+        <div class="field"><label for="prep-cache-dir">ASR cache dir</label><input id="prep-cache-dir" type="text" name="cache_dir" value="{_esc(values.get('cache_dir', workspace_default))}"></div>
+        <div class="field"><label for="prep-model-cache-dir">Model cache dir</label><input id="prep-model-cache-dir" type="text" name="model_cache_dir" value="{_esc(values.get('model_cache_dir', model_cache_default))}"></div>
+        <div class="field"><label for="prep-model-dir">Model dir (необязательно)</label><input id="prep-model-dir" type="text" name="model_dir" value="{_esc(values.get('model_dir', ''))}"></div>
+      </div>
+      <label><input type="checkbox" name="allow_download" value="1"{" checked" if str(values.get('allow_download', '')).lower() in ('1','true','on','yes') else ""}> Разрешить загрузку модели при отсутствии локально</label>
+    </details>
+    <div><button type="submit">Создать запись и запустить</button></div>
+  </form>
+</div>
+"""
+            confirmation_html += """
+<script>
+(function () {
+  const form = document.getElementById('confirm-recording');
+  if (!form) return;
+  const radios = Array.from(form.querySelectorAll('input[name="selected_group"]'));
+  const idInput = document.getElementById('prep-recording-id');
+  const titleInput = document.getElementById('prep-recording-title');
+  const sectionInputs = Array.from(form.querySelectorAll('input[name="section_ids"]'));
+  function applyGroup(radio) {
+    if (idInput && radio.dataset.recordingId) idInput.value = radio.dataset.recordingId;
+    if (titleInput && radio.dataset.recordingTitle) titleInput.value = radio.dataset.recordingTitle;
+    let suggested = [];
+    try { suggested = JSON.parse(radio.dataset.suggestedSections || '[]'); } catch (_error) {}
+    const selected = new Set(suggested);
+    sectionInputs.forEach(function (input) { input.checked = selected.has(input.value); });
+    form.querySelectorAll('.group-box').forEach(function (box) {
+      box.classList.toggle('selected', box.contains(radio));
+    });
+  }
+  radios.forEach(function (radio) {
+    radio.addEventListener('change', function () { if (radio.checked) applyGroup(radio); });
+  });
+})();
+</script>
+"""
+
+    body = f"""
+<h1>Подготовка записи</h1>
+<p class="muted">Загрузка FB2/ZIP и MP3 из браузера сохраняет файлы непосредственно в WSL-каталог рабочей области.
+Существующий импорт готовых JSONL остаётся на экране <a href="/import">Импорт</a>.</p>
+{confirmation_html}
+<div class="upload-grid">
+  <div class="panel">
+    <h2>1. Том FB2 или ZIP</h2>
+    <form class="stack" method="post" action="/prepare/text" enctype="multipart/form-data">
+      <div class="two-col">
+        <div class="field"><label for="prep-volume-id">Volume ID</label><input id="prep-volume-id" type="text" name="volume_id" required value="{_esc(values.get('volume_id') or selected_volume_id or 'vol-1')}"></div>
+        <div class="field"><label for="prep-volume-number">Номер тома</label><select id="prep-volume-number" name="volume_number">{volume_options}</select></div>
+      </div>
+      <div class="field"><label for="prep-volume-title">Название тома</label><input id="prep-volume-title" type="text" name="volume_title" value="{_esc(values.get('volume_title') or (selected_volume['title'] if selected_volume else 'Паргоронские байки. Том 1'))}"></div>
+      <div class="field"><label for="prep-fb2-file">FB2 или ZIP</label><input id="prep-fb2-file" type="file" name="fb2_file" accept=".fb2,.zip,application/xml,application/zip" required></div>
+      <div class="field"><label for="prep-member">Имя FB2 в ZIP (если файлов несколько)</label><input id="prep-member" type="text" name="member" value="{_esc(values.get('member', ''))}"></div>
+      <div><button type="submit">Разобрать и подключить том</button></div>
+    </form>
+  </div>
+  <div class="panel">
+    <h2>2. Части MP3</h2>
+    <p class="muted">Выберите сразу несколько локальных MP3: приложение сохранит их в рабочей области, сгруппирует по ведущему номеру и отсортирует численно.</p>
+    <form class="stack" method="post" action="/prepare/audio" enctype="multipart/form-data">
+      <div class="field"><label for="prep-audio-volume">Том</label><select id="prep-audio-volume" name="volume_id">{existing_volume_options or '<option value="">Сначала загрузите том</option>'}</select></div>
+      <div class="field"><label for="prep-audio-files">Файлы MP3</label><input id="prep-audio-files" type="file" name="audio_files" accept=".mp3,audio/mpeg" multiple required></div>
+      <div><button type="submit"{" disabled" if not volumes else ""}>Загрузить MP3 и предложить группы</button></div>
+    </form>
+  </div>
+</div>
+<h2>Разделы выбранного тома</h2>
+{sections_table}
+<h2>Загруженные MP3 и группы</h2>
+{uploaded_groups_table}
+<h2>Тома коллекции</h2>
+{volumes_table}
+<h2>Запуски подготовки</h2>
+{runs_table}
+"""
+    return _page("Подготовка", body, notice=notice, error=error)
+
+
+def _render_preparation_run(
+    library: AnnotationLibrary,
+    run: dict[str, Any],
+    *,
+    notice: str | None = None,
+) -> bytes:
+    status_kind = {
+        "completed": "ok",
+        "failed": "bad",
+        "running": "info",
+        "prepared": "warn",
+    }.get(run["status"], "neutral")
+    progress = run.get("progress") or {}
+    percent = 100.0 if run["status"] == "completed" else float(progress.get("percent") or 0.0)
+    percent = max(0.0, min(100.0, percent))
+    progress_phase = str(progress.get("phase") or run["stage"])
+    phase_label = _PREPARATION_PHASE_LABELS.get(progress_phase, progress_phase or run["stage"])
+    current_part_file = str(progress.get("current_part_file") or "")
+    initial_title = phase_label + (f" — {current_part_file}" if current_part_file else "")
+    model_download = (
+        progress.get("model_download")
+        if isinstance(progress.get("model_download"), dict)
+        else {}
+    )
+    download_total = model_download.get("bytes_total")
+    download_done = model_download.get("bytes_done")
+    indeterminate = progress_phase in {
+        "planned",
+        "source_hashing",
+        "source_probing",
+        "model_cache_check",
+        "model_resolving",
+        "model_loading",
+    } or (
+        progress_phase == "model_download"
+        and not (
+            isinstance(download_total, (int, float))
+            and download_total > 0
+            and isinstance(download_done, (int, float))
+        )
+    )
+    initial_detail = ""
+    if progress_phase == "model_download":
+        if isinstance(download_total, (int, float)) and download_total > 0:
+            initial_detail = (
+                f"{_format_bytes(download_done)} / {_format_bytes(download_total)}"
+            )
+        elif model_download.get("items_total"):
+            initial_detail = (
+                f"Файлы модели: {_esc(model_download.get('items_done') or 0)} / "
+                f"{_esc(model_download.get('items_total'))}"
+            )
+        else:
+            initial_detail = str(model_download.get("description") or "Получение файлов модели")
+    elif progress.get("windows_total"):
+        completed = int(progress.get("windows_completed") or 0)
+        total = max(1, int(progress.get("windows_total") or 1))
+        initial_detail = f"Окно {min(completed + 1, total)} / {total}"
+        if progress.get("cache_hits") is not None or progress.get("cache_misses") is not None:
+            initial_detail += (
+                f" · кэш: {progress.get('cache_hits') if progress.get('cache_hits') is not None else 0} попаданий / "
+                f"{progress.get('cache_misses') if progress.get('cache_misses') is not None else 0} промахов"
+            )
+    elif current_part_file:
+        initial_detail = (
+            f"Часть {progress.get('current_part_position', '?')} / "
+            f"{progress.get('parts_total', '?')} · {current_part_file}"
+        )
+    elif progress.get("model_cache_dir"):
+        initial_detail = f"Кэш модели: {progress.get('model_cache_dir')}"
+    progress_html = ""
+    if run["status"] == "running":
+        progress_html = f"""
+<div class="panel" id="prep-progress" data-run-id="{_esc(run['run_id'])}">
+  <script type="application/json" id="prep-phase-labels">{_json_for_script(_PREPARATION_PHASE_LABELS)}</script>
+  <strong id="prep-progress-title">{_esc(initial_title)}</strong>
+  <div class="progress-track"><div class="progress-bar{' indeterminate' if indeterminate else ''}" id="prep-progress-bar" style="width:{percent:.1f}%"></div></div>
+  <div class="muted" id="prep-progress-text">{percent:.1f}%</div>
+  <div class="muted mono" id="prep-progress-detail">{_esc(initial_detail)}</div>
+  <noscript><meta http-equiv="refresh" content="3"></noscript>
+</div>
+"""
+    error_html = ""
+    if run.get("error"):
+        error = run["error"]
+        error_html = f"""
+<div class="error">
+  <strong>Ошибка этапа {_esc(error.get('stage') or run['stage'])}</strong>
+  {f' · источник: <span class="mono">{_esc(error["source"])}</span>' if error.get('source') else ''}
+  <div>{_esc(error.get('message'))}</div>
+</div>
+"""
+    action_buttons: list[str] = []
+    if run["status"] in ("failed", "prepared"):
+        label = "Повторить" if run["status"] == "failed" else "Запустить"
+        action_buttons.append(
+            f'<form class="inline-form" method="post" action="/prepare/runs/{quote(run["run_id"])}/retry">'
+            f'<button type="submit">{label}</button></form>'
+        )
+    if run["status"] == "completed":
+        action_buttons.append(
+            f'<form class="inline-form" method="post" action="/prepare/runs/{quote(run["run_id"])}/rerun-alignment">'
+            '<button class="secondary" type="submit">Повторить выравнивание</button></form>'
+        )
+    queue_href = "/queue?" + urlencode(
+        {"volume_id": run["volume_id"], "recording_id": run["recording_id"]}
+    )
+    review_href = "/review?" + urlencode(
+        {"volume_id": run["volume_id"], "recording_id": run["recording_id"]}
+    )
+    batch_for_run = _find_batch_for_run(library, run)
+    batch_link_html = ""
+    if batch_for_run is not None:
+        batch_url = "/prepare?" + urlencode(
+            {
+                "volume_id": run["volume_id"],
+                "batch": batch_for_run.get("batch_id") or "",
+            }
+        )
+        batch_link_html = (
+            f'<a class="button secondary" href="{_esc(batch_url)}">'
+            "Все группы загрузки</a>"
+        )
+
+    summary_html = '<div class="panel muted">Сводка появится после завершения выравнивания.</div>'
+    if isinstance(run.get("summary"), dict):
+        summary = run["summary"]
+        reasons_rows = "".join(
+            f"<tr><td class=\"mono\">{_esc(reason)}</td><td>{_esc(count)}</td></tr>"
+            for reason, count in sorted((summary.get("not_found_reasons") or {}).items())
+        )
+        reasons_table = (
+            "<table><thead><tr><th>Причина not_found</th><th>Целей</th></tr></thead>"
+            f"<tbody>{reasons_rows}</tbody></table>"
+            if reasons_rows
+            else '<p class="muted">Ненайденных целей нет.</p>'
+        )
+        coverage_rows = "".join(
+            "<tr>"
+            f"<td>{_esc(item['position'])}</td>"
+            f"<td class=\"mono\">{_esc(item['file_name'])}</td>"
+            f"<td>{_format_seconds(item['start_sec'])} – {_format_seconds(item['end_sec'])}</td>"
+            f"<td>{_format_seconds(item['duration_seconds'])}</td>"
+            f"<td>{_esc(item.get('cache_hits') if item.get('cache_hits') is not None else '—')} / {_esc(item.get('cache_misses') if item.get('cache_misses') is not None else '—')}</td>"
+            f"<td class=\"mono muted\">{_esc(item.get('resolved_revision') or '—')}</td>"
+            "</tr>"
+            for item in summary.get("asr_coverage", [])
+        )
+        coverage_table = (
+            "<table><thead><tr><th>№</th><th>Источник</th><th>ASR coverage</th><th>Длительность</th>"
+            "<th>Cache hits / misses</th><th>Ревизия модели</th></tr></thead>"
+            f"<tbody>{coverage_rows}</tbody></table>"
+        )
+        selected_titles = ", ".join(
+            f"{section['section_id']} ({section.get('title') or section.get('section_kind') or '—'})"
+            for section in summary.get("selected_sections", [])
+        ) or "—"
+        summary_html = f"""
+<div class="panel">
+  <h2>Сводка выравнивания</h2>
+  <p><strong>Область:</strong> выбранные разделы {_esc(selected_titles)}; ASR покрывает {_format_seconds(summary.get('total_asr_seconds', 0))} исходного аудио по {len(summary.get('asr_coverage', []))} частям.</p>
+  <p class="muted">{_esc(summary.get('counts_note') or '')}</p>
+  <div class="summary-cards">
+    <div class="stat"><div class="value">{_esc(summary.get('found', 0))}</div><div class="label">Found</div></div>
+    <div class="stat"><div class="value">{_esc(summary.get('trimmed', 0))}</div><div class="label">С обрезанным краем</div></div>
+    <div class="stat"><div class="value">{_esc(summary.get('cross_file', 0))}</div><div class="label">Cross-file</div></div>
+    <div class="stat"><div class="value">{_esc(summary.get('not_found', 0))}</div><div class="label">Not found</div></div>
+    <div class="stat"><div class="value">{_esc(summary.get('targets', 0))}</div><div class="label">Всего целей</div></div>
+  </div>
+  <p class="muted">Обрезанные края: start={_esc(summary.get('start_trimmed', 0))}, end={_esc(summary.get('end_trimmed', 0))}. Partial и cross-file могут пересекаться.</p>
+  <p><a class="button" href="{_esc(queue_href)}">Открыть очередь разметки</a>
+  <a class="button secondary" href="{_esc(review_href)}">Перейти к разметке</a></p>
+  <h3>not_found по причинам</h3>
+  {reasons_table}
+  <h3>ASR coverage</h3>
+  {coverage_table}
+</div>
+"""
+
+    selected_sections_rows = "".join(
+        "<tr>"
+        f"<td>{_esc(section['section_ordinal'])}</td>"
+        f"<td class=\"mono\">{_esc(section['section_id'])}</td>"
+        f"<td>{_esc(section['section_kind'] or '—')}</td>"
+        f"<td>{_esc(section['title'] or '—')}</td>"
+        "</tr>"
+        for section in run["selected_sections"]
+    )
+    parts_rows = "".join(
+        "<tr>"
+        f"<td>{_esc(part['position'])}</td>"
+        f"<td class=\"mono\">{_esc(part['file_name'])}</td>"
+        f"<td class=\"mono muted\">{_esc(part.get('content_sha256') or '—')}</td>"
+        f"<td>{_esc(part['status'])}"
+        f"{f'<div class=\"muted\">{_esc(part["error_message"])}</div>' if part.get('error_message') else ''}</td>"
+        f"<td>{_esc(part.get('cache_hits') if part.get('cache_hits') is not None else '—')} / {_esc(part.get('cache_misses') if part.get('cache_misses') is not None else '—')}</td>"
+        "</tr>"
+        for part in run["parts"]
+    )
+    settings_json = json.dumps(run.get("settings") or {}, ensure_ascii=False, indent=2, sort_keys=True)
+    body = f"""
+<p><a href="/prepare">← К подготовке</a> {batch_link_html}</p>
+<h1>Запуск подготовки {_esc(run['run_id'])}</h1>
+<p>{_badge(run['status'], status_kind)} {_badge(run['stage'], 'neutral')}
+<span class="muted">попыток: {_esc(run['attempt_count'])} · обновлён: <span class="mono">{_esc(run['updated_at'])}</span></span></p>
+{progress_html}
+{error_html}
+<div class="review-nav">{''.join(action_buttons)}</div>
+{summary_html}
+<h2>Входные данные</h2>
+<dl class="meta-grid">
+  <div><dt>Том</dt><dd>{_esc(run['volume_number'])} · {_esc(run['volume_title'])} <span class="mono muted">{_esc(run['volume_id'])}</span></dd></div>
+  <div><dt>Запись</dt><dd>{_esc(run['recording_title'])} <span class="mono muted">{_esc(run['recording_id'])}</span></dd></div>
+  <div><dt>Text revision</dt><dd class="mono">{_esc(run['text_revision'])}</dd></div>
+  <div><dt>ASR coverage</dt><dd>{_format_seconds(sum((part.get('asr_coverage') or {}).get('duration_seconds', 0.0) for part in run['parts']))}</dd></div>
+</dl>
+<h3>Разделы записи</h3>
+<table><thead><tr><th>Ordinal</th><th>Section ID</th><th>Тип</th><th>Название</th></tr></thead><tbody>{selected_sections_rows}</tbody></table>
+<h3>Подтверждённый порядок MP3</h3>
+<table><thead><tr><th>№</th><th>Файл</th><th>SHA-256</th><th>Статус</th><th>Cache hits / misses</th></tr></thead><tbody>{parts_rows}</tbody></table>
+<details class="panel"><summary>Параметры запуска и модели</summary><pre class="mono">{_esc(settings_json)}</pre></details>
+"""
+    if run["status"] == "running":
+        body += """
+<script>
+(function () {
+  const box = document.getElementById('prep-progress');
+  if (!box) return;
+  const runId = box.dataset.runId;
+  const bar = document.getElementById('prep-progress-bar');
+  const text = document.getElementById('prep-progress-text');
+  const title = document.getElementById('prep-progress-title');
+  const detail = document.getElementById('prep-progress-detail');
+  const labelsNode = document.getElementById('prep-phase-labels');
+  const phaseLabels = labelsNode ? JSON.parse(labelsNode.textContent || '{}') : {};
+  function formatBytes(value) {
+    const size = Number(value);
+    if (!Number.isFinite(size)) return '?';
+    if (size >= 1073741824) return (size / 1073741824).toFixed(2) + ' ГБ';
+    if (size >= 1048576) return (size / 1048576).toFixed(1) + ' МБ';
+    if (size >= 1024) return Math.round(size / 1024) + ' КБ';
+    return Math.round(size) + ' Б';
+  }
+  async function poll() {
+    try {
+      const response = await fetch('/api/preparation/runs/' + encodeURIComponent(runId), {cache: 'no-store'});
+      if (!response.ok) return;
+      const data = await response.json();
+      const progress = data.progress || {};
+      const phase = progress.phase || data.stage || '';
+      const percent = data.status === 'completed' ? 100 : Number(progress.percent || 0);
+      const label = phaseLabels[phase] || data.stage || data.status;
+      const currentPart = progress.current_part_file || '';
+      if (title) title.textContent = label + (currentPart ? ' — ' + currentPart : '');
+      const modelDownload = progress.model_download || {};
+      const indeterminate = data.status === 'running' && (
+        ['planned', 'source_hashing', 'source_probing', 'model_cache_check', 'model_resolving', 'model_loading'].includes(phase) ||
+        (phase === 'model_download' && !(Number(modelDownload.bytes_total) > 0 && Number.isFinite(Number(modelDownload.bytes_done))))
+      );
+      if (bar) {
+        bar.classList.toggle('indeterminate', indeterminate);
+        if (!indeterminate) bar.style.width = Math.max(0, Math.min(100, percent)).toFixed(1) + '%';
+      }
+      if (text) text.textContent = percent.toFixed(1) + '%';
+      let detailText = '';
+      if (phase === 'model_download') {
+        if (Number(modelDownload.bytes_total) > 0) {
+          detailText = formatBytes(modelDownload.bytes_done) + ' / ' + formatBytes(modelDownload.bytes_total);
+        } else if (Number(modelDownload.items_total) > 0) {
+          detailText = 'Файлы модели: ' + Number(modelDownload.items_done || 0) + ' / ' + Number(modelDownload.items_total);
+        } else {
+          detailText = modelDownload.description || 'Получение файлов модели';
+        }
+      } else if (Number(progress.windows_total) > 0) {
+        const completed = Number(progress.windows_completed || 0);
+        const total = Math.max(1, Number(progress.windows_total));
+        detailText = 'Окно ' + Math.min(completed + 1, total) + ' / ' + total;
+        if ((progress.cache_hits !== null && progress.cache_hits !== undefined) || (progress.cache_misses !== null && progress.cache_misses !== undefined)) {
+          detailText += ' · кэш: ' + Number(progress.cache_hits || 0) + ' попаданий / ' + Number(progress.cache_misses || 0) + ' промахов';
+        }
+      } else if (Number(progress.targets_total) > 0) {
+        detailText = 'Цели: ' + Number(progress.completed_targets || 0) + ' / ' + Number(progress.targets_total);
+      } else if (currentPart) {
+        detailText = 'Часть ' + (progress.current_part_position || '?') + ' / ' + (progress.parts_total || '?') + ' · ' + currentPart;
+      } else if (progress.model_cache_dir) {
+        detailText = 'Кэш модели: ' + progress.model_cache_dir;
+      }
+      if (detail) detail.textContent = detailText;
+      if (data.status !== 'running') { window.location.reload(); return; }
+    } catch (_error) {}
+    setTimeout(poll, 1500);
+  }
+  setTimeout(poll, 1000);
+})();
+</script>
+"""
+    return _page("Подготовка", body, notice=notice)
+
+
 def _segment_summary(item: dict[str, Any]) -> str:
     if not item["segments"]:
         if item["proposal_status"] == "not_found":
@@ -699,6 +1605,7 @@ def _segment_summary(item: dict[str, Any]) -> str:
     parts = []
     for index, segment in enumerate(item["segments"]):
         name = Path(names[index]).name if index < len(names) and names[index] else segment["source_audio_id"]
+        name = _middle_ellipsis_filename(name)
         parts.append(
             f"{name}: {_format_seconds(segment['start_sec'])}–{_format_seconds(segment['end_sec'])}"
         )
@@ -884,7 +1791,8 @@ def _render_segment_table(segments: list[dict[str, Any]], *, raw_segments: list[
     for index, segment in enumerate(segments):
         raw = raw_segments[index] if index < len(raw_segments) and isinstance(raw_segments[index], dict) else {}
         audio_file = raw.get("audio_file") or segment.get("local_path") or segment.get("audio_file") or ""
-        file_name = segment.get("file_name") or Path(str(audio_file)).name
+        full_file_name = segment.get("file_name") or Path(str(audio_file)).name or str(audio_file)
+        file_name = _middle_ellipsis_filename(full_file_name)
         source_id = segment.get("source_audio_id") or "—"
         duration = segment.get("duration_seconds")
         availability_cell = (
@@ -895,8 +1803,7 @@ def _render_segment_table(segments: list[dict[str, Any]], *, raw_segments: list[
         rows.append(
             "<tr>"
             f"<td>{index + 1}</td>"
-            f"<td><span class=\"mono\">{_esc(file_name or audio_file)}</span>"
-            f"<div class=\"muted mono\">{_esc(audio_file)}</div></td>"
+            f"<td><span class=\"mono filename\" title=\"{_esc(full_file_name)}\">{_esc(file_name)}</span></td>"
             f"<td class=\"mono\">{_esc(source_id)}</td>"
             f"<td class=\"mono\">{_format_seconds(segment.get('start_sec'))} – {_format_seconds(segment.get('end_sec'))}</td>"
             f"<td>{_format_seconds(duration)}</td>"
@@ -1255,8 +2162,13 @@ def _render_boundary_editor(
         segment = segment if isinstance(segment, dict) else {}
         source_id = str(segment.get("source_audio_id") or "")
         info = lookup.get(source_id, {})
-        file_name = info.get("file_name") or info.get("audio_file") or source_id or "—"
-        local_path = info.get("local_path") or ""
+        file_name = (
+            info.get("file_name")
+            or Path(str(info.get("audio_file") or "")).name
+            or source_id
+            or "—"
+        )
+        display_file_name = _middle_ellipsis_filename(file_name)
         duration = info.get("duration_seconds")
         duration_attr = (
             f' max="{_esc(f"{float(duration):.6f}")}"'
@@ -1273,9 +2185,8 @@ def _render_boundary_editor(
         rows.append(
             f'<tr class="segment-editor-row" data-source-audio-id="{_esc(source_id)}">'
             f'<td>{index + 1}</td>'
-            f'<td><span class="mono">{_esc(file_name)}</span>'
-            f'<div class="source-meta mono">{_esc(source_id)}</div>'
-            f'<div class="source-meta mono">{_esc(local_path)}</div></td>'
+            f'<td><span class="mono filename" title="{_esc(file_name)}">{_esc(display_file_name)}</span>'
+            f'<div class="source-meta mono" title="{_esc(source_id)}">{_esc(source_id)}</div></td>'
             f'<td class="mono">{_format_seconds(duration)}</td>'
             f'<td><input type="hidden" name="segment_{index}_source_audio_id" value="{_esc(source_id)}">'
             f'<input type="number" name="segment_{index}_start_sec" data-field="start" '
@@ -2480,8 +3391,14 @@ class WebResponse:
 class AnnotationApplication:
     """Socket-independent request routing shared by the HTTP server and tests."""
 
-    def __init__(self, library: AnnotationLibrary) -> None:
+    def __init__(
+        self,
+        library: AnnotationLibrary,
+        *,
+        preparation: PreparationPipeline | None = None,
+    ) -> None:
         self.library = library
+        self.preparation = preparation or PreparationPipeline(library)
 
     @staticmethod
     def _html(payload: bytes, status: int = 200) -> WebResponse:
@@ -2540,6 +3457,307 @@ class AnnotationApplication:
         if not isinstance(data, dict):
             raise AnnotationError("JSON body must be an object")
         return data
+
+    @staticmethod
+    def _cleanup_multipart_form(form: MultipartForm) -> None:
+        for uploads in form.files.values():
+            for upload in uploads:
+                try:
+                    upload.temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _parse_multipart_body(self, body: bytes, content_type: str) -> MultipartForm:
+        return parse_multipart_stream(
+            io.BytesIO(body),
+            len(body),
+            content_type,
+            temp_dir=self.library.workspace / ".upload-tmp",
+        )
+
+    def _store_uploaded_file(
+        self,
+        upload: MultipartFile,
+        *,
+        category: str,
+        allowed_suffixes: tuple[str, ...],
+    ) -> dict[str, Any]:
+        file_name = _safe_upload_filename(upload.filename)
+        suffix = Path(file_name).suffix.lower()
+        if suffix not in allowed_suffixes:
+            raise AnnotationImportError(
+                f"file {file_name} has unsupported extension; expected "
+                + ", ".join(allowed_suffixes)
+            )
+        if upload.size_bytes <= 0:
+            raise AnnotationImportError(f"uploaded file is empty: {file_name}")
+        final_dir = self.library.workspace / "media" / category / upload.content_sha256
+        final_dir.mkdir(parents=True, exist_ok=True)
+        final_path = final_dir / file_name
+        if final_path.exists():
+            upload.temp_path.unlink(missing_ok=True)
+        else:
+            upload.temp_path.replace(final_path)
+        return {
+            "file_name": file_name,
+            "path": str(final_path),
+            "content_sha256": upload.content_sha256,
+            "size_bytes": upload.size_bytes,
+            "content_type": upload.content_type,
+        }
+
+    def _save_audio_batch(
+        self,
+        volume_id: str,
+        uploads: list[MultipartFile],
+    ) -> dict[str, Any]:
+        for upload in uploads:
+            if Path(_safe_upload_filename(upload.filename)).suffix.lower() != ".mp3":
+                raise AnnotationImportError(
+                    f"file {upload.filename} is not an MP3; select .mp3 parts"
+                )
+        stored_files = [
+            self._store_uploaded_file(
+                upload,
+                category="audio",
+                allowed_suffixes=(".mp3",),
+            )
+            for upload in uploads
+        ]
+        ordered_identity = sorted(
+            (item["content_sha256"], item["file_name"]) for item in stored_files
+        )
+        batch_id = "batch-" + sha256_text(
+            canonical_json([volume_id, ordered_identity])
+        )[:16]
+        batch_payload = {
+            "schema_version": 1,
+            "batch_id": batch_id,
+            "volume_id": volume_id,
+            "created_at": utc_now(),
+            "files": stored_files,
+        }
+        batch_path = (
+            self.library.workspace
+            / "uploads"
+            / "audio"
+            / "batches"
+            / f"{batch_id}.json"
+        )
+        write_json(batch_payload, str(batch_path))
+        return batch_payload
+
+    def _dispatch_multipart(self, path: str, form: MultipartForm) -> WebResponse:
+        try:
+            if path == "/prepare/text":
+                fields = {
+                    key: values[-1] if values else ""
+                    for key, values in form.fields.items()
+                }
+                try:
+                    uploaded = form.files.get("fb2_file", [])
+                    if len(uploaded) != 1:
+                        raise AnnotationImportError(
+                            "выберите один файл FB2 или ZIP"
+                        )
+                    stored = self._store_uploaded_file(
+                        uploaded[0],
+                        category="fb2",
+                        allowed_suffixes=(".fb2", ".zip"),
+                    )
+                    try:
+                        volume_number = int(fields.get("volume_number") or "1")
+                    except ValueError as exc:
+                        raise AnnotationError("volume_number must be an integer") from exc
+                    result = self.library.import_volume_text(
+                        volume_id=str(fields.get("volume_id") or ""),
+                        volume_number=volume_number,
+                        volume_title=fields.get("volume_title") or None,
+                        source_path=stored["path"],
+                        member=fields.get("member") or None,
+                    )
+                except (AnnotationError, OSError, ValueError) as exc:
+                    return self._html(
+                        _render_preparation(
+                            self.library,
+                            {},
+                            values=fields,
+                            error=str(exc),
+                        ),
+                        status=400,
+                    )
+                notice = (
+                    f"Том {result['volume_id']} разобран: разделов {len(result['sections'])}, "
+                    f"абзацев {result['paragraphs']}, целей {result['targets']}."
+                )
+                return self._redirect(
+                    f"/prepare?{urlencode({'volume_id': result['volume_id'], 'notice': notice})}"
+                )
+
+            if path == "/prepare/audio":
+                fields = {
+                    key: values[-1] if values else ""
+                    for key, values in form.fields.items()
+                }
+                volume_id = str(fields.get("volume_id") or "").strip()
+                try:
+                    if not volume_id:
+                        raise AnnotationError("выберите том для записи")
+                    volumes = self.library.summary()["volumes"]
+                    if not any(item["volume_id"] == volume_id for item in volumes):
+                        raise AnnotationError(f"том не найден: {volume_id}")
+                    uploads = [
+                        item
+                        for item in form.files.get("audio_files", [])
+                        if item.filename.strip()
+                    ]
+                    if not uploads:
+                        raise AnnotationImportError("выберите один или несколько MP3")
+                    batch = self._save_audio_batch(volume_id, uploads)
+                except (AnnotationError, OSError, ValueError) as exc:
+                    return self._html(
+                        _render_preparation(
+                            self.library,
+                            {"volume_id": volume_id} if volume_id else {},
+                            values=fields,
+                            error=str(exc),
+                        ),
+                        status=400,
+                    )
+                notice = (
+                    f"Загружено MP3: {len(batch['files'])}. "
+                    "Проверьте предложенные группы, порядок и разделы."
+                )
+                return self._redirect(
+                    "/prepare?"
+                    + urlencode(
+                        {
+                            "volume_id": volume_id,
+                            "batch": batch["batch_id"],
+                            "notice": notice,
+                        }
+                    )
+                )
+            raise AnnotationNotFoundError(f"route not found: {path}")
+        finally:
+            self._cleanup_multipart_form(form)
+
+    def _prepare_settings_from_form(self, form: dict[str, str]) -> dict[str, Any]:
+        def parse_float(key: str, default: float) -> float:
+            raw_value = form.get(key)
+            if raw_value is None or str(raw_value).strip() == "":
+                return default
+            try:
+                return float(raw_value)
+            except ValueError as exc:
+                raise AnnotationError(f"{key} must be a number") from exc
+
+        return {
+            "model_selector": form.get("model_selector") or "base",
+            "model_revision": form.get("model_revision") or "main",
+            "allow_download": str(form.get("allow_download") or "").strip().lower()
+            in ("1", "true", "yes", "on"),
+            "cpu_threads": int(form.get("cpu_threads") or 4),
+            "window_seconds": parse_float("window_seconds", 30.0),
+            "overlap_seconds": parse_float("overlap_seconds", 5.0),
+            "cache_dir": form.get("cache_dir") or str(self.library.workspace / "asr" / "cache"),
+            "model_cache_dir": form.get("model_cache_dir")
+            or str(self.library.workspace / "asr" / "models"),
+            "model_dir": form.get("model_dir") or None,
+        }
+
+    def _handle_prepare_confirm(
+        self,
+        form_values: dict[str, list[str]],
+        form: dict[str, str],
+    ) -> WebResponse:
+        batch_id = str(form.get("batch_id") or "").strip()
+        volume_id = str(form.get("volume_id") or "").strip()
+        render_values = dict(form)
+        render_values["section_ids"] = [
+            value.strip() for value in form_values.get("section_ids", []) if value.strip()
+        ]
+        try:
+            batch = _load_audio_batch(self.library, batch_id)
+            batch_volume_id = str(batch.get("volume_id") or "")
+            if volume_id and batch_volume_id and volume_id != batch_volume_id:
+                raise AnnotationError("набор MP3 относится к другому тому")
+            volume_id = batch_volume_id or volume_id
+            groups = suggest_audio_groups(
+                [str(item["path"]) for item in batch["files"]]
+            )["groups"]
+            try:
+                selected_group_index = int(form.get("selected_group") or "0")
+            except ValueError as exc:
+                raise AnnotationError("selected_group must be an integer") from exc
+            if not 0 <= selected_group_index < len(groups):
+                raise AnnotationError("выберите предложенную группу MP3")
+            render_values["selected_group"] = str(selected_group_index)
+            selected_group = groups[selected_group_index]
+            group_parts = list(selected_group["parts"])
+            positions: list[tuple[int, dict[str, Any]]] = []
+            for part_index, part in enumerate(group_parts):
+                raw_position = form.get(
+                    f"order_{selected_group_index}_{part_index}",
+                    str(part_index + 1),
+                )
+                try:
+                    position = int(raw_position)
+                except ValueError as exc:
+                    raise AnnotationError("порядок частей должен быть целым числом") from exc
+                positions.append((position, part))
+            expected = set(range(1, len(group_parts) + 1))
+            if {position for position, _ in positions} != expected:
+                raise AnnotationError(
+                    "порядок частей должен содержать уникальные номера от 1 до "
+                    f"{len(group_parts)}"
+                )
+            positions.sort(key=lambda item: item[0])
+            ordered_paths = [part["path"] for _, part in positions]
+            section_ids = render_values["section_ids"]
+            if not section_ids:
+                raise AnnotationError("отметьте хотя бы один раздел записи")
+            recording_id = str(form.get("recording_id") or "").strip()
+            if not recording_id:
+                raise AnnotationError("recording_id обязателен")
+            recording_title = str(form.get("recording_title") or "").strip() or None
+            settings = self._prepare_settings_from_form(form)
+            prepared = self.preparation.prepare_run(
+                volume_id=volume_id,
+                recording_id=recording_id,
+                recording_title=recording_title,
+                section_ids=section_ids,
+                audio_parts=ordered_paths,
+                settings=settings,
+            )
+            reused_existing = prepared["status"] in ("running", "completed")
+            run = prepared if reused_existing else self.preparation.start(prepared["run_id"])
+        except (AnnotationError, OSError, ValueError) as exc:
+            return self._html(
+                _render_preparation(
+                    self.library,
+                    {"volume_id": volume_id, "batch": batch_id},
+                    values=render_values,
+                    error=str(exc),
+                ),
+                status=400,
+            )
+        notice = (
+            "Запуск уже выполнен; открыт сохранённый результат."
+            if reused_existing and run["status"] == "completed"
+            else (
+                "Запуск уже выполняется."
+                if reused_existing and run["status"] == "running"
+                else (
+                    "Запуск завершён."
+                    if run["status"] == "completed"
+                    else ("Запуск подготовлен." if run["status"] == "prepared" else "Запуск начат.")
+                )
+            )
+        )
+        return self._redirect(
+            f"/prepare/runs/{quote(run['run_id'])}?{urlencode({'notice': notice})}"
+        )
 
     @staticmethod
     def _encode_playback_segments(segments: list[dict[str, Any]]) -> str:
@@ -2795,6 +4013,24 @@ class AnnotationApplication:
             return self._html(_render_library(self.library, notice=query.get("notice")))
         if path == "/import":
             return self._html(_render_import_form())
+        if path == "/prepare":
+            return self._html(
+                _render_preparation(
+                    self.library,
+                    query,
+                    notice=query.get("notice"),
+                )
+            )
+        if path.startswith("/prepare/runs/"):
+            run_id = path.removeprefix("/prepare/runs/")
+            run = self.library.get_preparation_run(run_id)
+            return self._html(
+                _render_preparation_run(
+                    self.library,
+                    run,
+                    notice=query.get("notice"),
+                )
+            )
         if path == "/queue":
             return self._html(_render_queue(self.library, query))
         if path == "/cast":
@@ -2807,6 +4043,23 @@ class AnnotationApplication:
             )
         if path == "/api/library/summary":
             return self._json(self.library.summary())
+        if path == "/api/preparation/sections":
+            items = self.library.list_sections(
+                volume_id=query.get("volume_id") or None
+            )
+            return self._json({"items": items, "total": len(items)})
+        if path == "/api/preparation/runs":
+            limit_raw = query.get("limit")
+            limit = int(limit_raw) if limit_raw not in (None, "") else 50
+            items = self.library.list_preparation_runs(
+                volume_id=query.get("volume_id") or None,
+                recording_id=query.get("recording_id") or None,
+                limit=limit,
+            )
+            return self._json({"items": items, "total": len(items)})
+        if path.startswith("/api/preparation/runs/"):
+            run_id = path.removeprefix("/api/preparation/runs/")
+            return self._json(self.library.get_preparation_run(run_id))
         if path == "/api/cast/summary":
             return self._json(self.library.cast_summary())
         if path in ("/api/cast/candidates", "/api/cast/credits"):
@@ -2951,6 +4204,86 @@ class AnnotationApplication:
         body: bytes,
         headers: dict[str, str],
     ) -> WebResponse:
+        if path == "/prepare/confirm":
+            form_values = self._parse_form_values(body)
+            form = {
+                key: values[-1] if values else ""
+                for key, values in form_values.items()
+            }
+            return self._handle_prepare_confirm(form_values, form)
+        if path.startswith("/prepare/runs/"):
+            remainder = path.removeprefix("/prepare/runs/")
+            run_id, separator, action = remainder.partition("/")
+            if separator and action in ("retry", "start"):
+                run = self.preparation.retry(run_id)
+                notice = "Запуск завершён." if run["status"] == "completed" else "Запуск возобновлён."
+                return self._redirect(
+                    f"/prepare/runs/{quote(run_id)}?{urlencode({'notice': notice})}"
+                )
+            if separator and action == "rerun-alignment":
+                run = self.preparation.rerun_alignment(run_id)
+                notice = (
+                    "Выравнивание завершено."
+                    if run["status"] == "completed"
+                    else "Выравнивание запущено."
+                )
+                return self._redirect(
+                    f"/prepare/runs/{quote(run_id)}?{urlencode({'notice': notice})}"
+                )
+            raise AnnotationNotFoundError(f"route not found: {path}")
+        if path == "/api/preparation/import-volume":
+            payload = self._parse_json(body)
+            return self._json(
+                self.library.import_volume_text(
+                    volume_id=str(payload.get("volume_id") or ""),
+                    volume_number=payload.get("volume_number", 1),
+                    volume_title=payload.get("volume_title") or None,
+                    source_path=str(payload.get("source_path") or payload.get("path") or ""),
+                    member=payload.get("member") or None,
+                    collection_id=str(payload.get("collection_id") or "pargoronskie_bajki"),
+                )
+            )
+        if path == "/api/preparation/suggest":
+            payload = self._parse_json(body)
+            raw_paths = payload.get("audio_paths", payload.get("paths"))
+            if isinstance(raw_paths, str):
+                raw_paths = _split_lines(raw_paths)
+            if not isinstance(raw_paths, list):
+                raise AnnotationError("audio_paths must be a list")
+            return self._json(suggest_audio_groups(raw_paths))
+        if path == "/api/preparation/prepare":
+            payload = self._parse_json(body)
+            section_ids = payload.get("section_ids")
+            if isinstance(section_ids, str):
+                section_ids = _split_sections(section_ids) or []
+            if not isinstance(section_ids, list):
+                raise AnnotationError("section_ids must be a list")
+            audio_parts = payload.get("audio_parts") or payload.get("parts")
+            if isinstance(audio_parts, str):
+                audio_parts = _split_lines(audio_parts)
+            if not isinstance(audio_parts, list):
+                raise AnnotationError("audio_parts must be a list")
+            prepared = self.preparation.prepare_run(
+                volume_id=str(payload.get("volume_id") or ""),
+                recording_id=str(payload.get("recording_id") or ""),
+                recording_title=payload.get("recording_title") or None,
+                section_ids=[str(item) for item in section_ids],
+                audio_parts=audio_parts,
+                settings=payload.get("settings") or payload.get("run_settings"),
+                part_ranges=payload.get("part_ranges"),
+            )
+            if payload.get("start", True):
+                if prepared["status"] not in ("running", "completed"):
+                    prepared = self.preparation.start(prepared["run_id"])
+            return self._json(prepared)
+        if path.startswith("/api/preparation/runs/"):
+            remainder = path.removeprefix("/api/preparation/runs/")
+            run_id, separator, action = remainder.partition("/")
+            if separator and action in ("retry", "start"):
+                return self._json(self.preparation.retry(run_id))
+            if separator and action == "rerun-alignment":
+                return self._json(self.preparation.rerun_alignment(run_id))
+            raise AnnotationNotFoundError(f"route not found: {path}")
         if path == "/import":
             form = self._parse_form(body)
             try:
@@ -3273,6 +4606,10 @@ class AnnotationApplication:
                     response, normalized_headers.get("range")
                 )
             if method == "POST":
+                content_type = normalized_headers.get("content-type", "")
+                if content_type.lower().startswith("multipart/form-data"):
+                    form = self._parse_multipart_body(body, content_type)
+                    return self._dispatch_multipart(path, form)
                 if len(body) > 2 * 1024 * 1024:
                     raise AnnotationError("request body is too large")
                 return self._dispatch_post(path, body, normalized_headers)
@@ -3280,6 +4617,40 @@ class AnnotationApplication:
                 _page("Метод не поддерживается", '<div class="error">Method not allowed</div>'),
                 status=int(HTTPStatus.METHOD_NOT_ALLOWED),
             )
+        except Exception as exc:
+            return self._error_response(exc, json_response=is_api)
+
+    def handle_request_stream(
+        self,
+        method: str,
+        target: str,
+        stream: Any,
+        content_length: int,
+        headers: dict[str, str] | None = None,
+    ) -> WebResponse:
+        """Handle an HTTP request whose multipart body is streamed from the socket."""
+        parsed = urlparse(target)
+        path = unquote(parsed.path)
+        normalized_headers = {
+            key.lower(): value for key, value in (headers or {}).items()
+        }
+        is_api = path.startswith("/api/")
+        content_type = normalized_headers.get("content-type", "")
+        try:
+            if method != "POST" or not content_type.lower().startswith("multipart/form-data"):
+                return self._error_response(
+                    AnnotationError("streaming body is supported only for multipart POST"),
+                    json_response=is_api,
+                )
+            if content_length <= 0:
+                raise AnnotationError("multipart upload is empty")
+            form = parse_multipart_stream(
+                stream,
+                content_length,
+                content_type,
+                temp_dir=self.library.workspace / ".upload-tmp",
+            )
+            return self._dispatch_multipart(path, form)
         except Exception as exc:
             return self._error_response(exc, json_response=is_api)
 
@@ -3304,6 +4675,25 @@ class AnnotationRequestHandler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length else b""
 
     def _serve(self, method: str) -> None:
+        content_type = self.headers.get("Content-Type", "")
+        if method == "POST" and content_type.lower().startswith("multipart/form-data"):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise AnnotationError("invalid Content-Length")
+                response = self.application.handle_request_stream(
+                    method,
+                    self.path,
+                    self.rfile,
+                    length,
+                    headers=dict(self.headers.items()),
+                )
+            except (AnnotationError, ValueError) as exc:
+                response = self.application._error_response(  # noqa: SLF001
+                    exc, json_response=self.path.startswith("/api/")
+                )
+            self._send_response(response)
+            return
         try:
             body = self._read_body()
         except AnnotationError as exc:
@@ -3317,15 +4707,21 @@ class AnnotationRequestHandler(BaseHTTPRequestHandler):
                 body=body,
                 headers=dict(self.headers.items()),
             )
-        self.send_response(response.status)
-        self.send_header("Content-Type", response.content_type)
-        self.send_header("Content-Length", str(len(response.body)))
-        self.send_header("Cache-Control", "no-store")
-        for key, value in response.headers.items():
-            self.send_header(key, value)
-        self.end_headers()
-        if response.body:
-            self.wfile.write(response.body)
+        self._send_response(response)
+
+    def _send_response(self, response: WebResponse) -> None:
+        try:
+            self.send_response(response.status)
+            self.send_header("Content-Type", response.content_type)
+            self.send_header("Content-Length", str(len(response.body)))
+            self.send_header("Cache-Control", "no-store")
+            for key, value in response.headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if response.body:
+                self.wfile.write(response.body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._serve("GET")

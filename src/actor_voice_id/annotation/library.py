@@ -6,20 +6,25 @@ import csv
 import json
 import re
 import sqlite3
+import tempfile
 import threading
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from ..alignment.pipeline import build_summary as build_alignment_summary
-from ..artifacts import sha256_file
+from ..artifacts import sha256_file, write_jsonl
 from ..audio.source import AudioDecodeError, DependencyError, probe_source_live, source_identity
+from ..text.fb2 import InputError
+from ..text.parse import parse_fb2
 from .models import (
     ANNOTATION_SCHEMA_ID,
     DEFAULT_MANIFESTS_DIR,
     DEFAULT_WORKSPACE,
+    MAX_COLLECTION_VOLUMES,
+    PREPARATION_RUN_SCHEMA_VERSION,
     QUALITY_FLAG_CATALOG,
     ROLE_SCOPE_KINDS,
     AnnotationError,
@@ -34,7 +39,9 @@ from .models import (
     require_finite_number,
     review_manifest_record,
     save_review_manifest_records,
+    save_source_catalog_records,
     sha256_text,
+    source_catalog_record,
     stable_actor_id,
     stable_alignment_run_id,
     stable_audio_source_id,
@@ -42,6 +49,7 @@ from .models import (
     stable_cast_snapshot_id,
     stable_clip_id,
     stable_proposal_id,
+    stable_preparation_run_id,
     stable_role_id,
     utc_now,
     validate_identifier,
@@ -2150,6 +2158,303 @@ class AnnotationLibrary:
             candidates = candidates[:limit_value]
         return candidates
 
+    @staticmethod
+    def _store_loaded_text(
+        connection: sqlite3.Connection,
+        *,
+        volume_id: str,
+        collection_id: str,
+        volume_number: int,
+        volume_title: str,
+        loaded_text: _LoadedText,
+        now: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO volumes(
+                volume_id, collection_id, display_number, title, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(volume_id) DO UPDATE SET
+                collection_id = excluded.collection_id,
+                display_number = excluded.display_number,
+                title = excluded.title,
+                updated_at = excluded.updated_at
+            """,
+            (
+                volume_id,
+                collection_id,
+                volume_number,
+                volume_title,
+                now,
+                now,
+            ),
+        )
+        existing_revision = connection.execute(
+            "SELECT * FROM text_revisions WHERE volume_id = ? AND text_revision = ?",
+            (volume_id, loaded_text.text_revision),
+        ).fetchone()
+        if existing_revision is None:
+            connection.execute(
+                """
+                INSERT INTO text_revisions(
+                    volume_id, text_revision, is_current, text_jsonl_path,
+                    text_jsonl_sha256, text_jsonl_size_bytes, fb2_source_path,
+                    fb2_source_sha256, fb2_sha256, fb2_bytes, parser_name,
+                    parser_version, schema_id, imported_at
+                ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    volume_id,
+                    loaded_text.text_revision,
+                    str(loaded_text.path),
+                    loaded_text.sha256,
+                    loaded_text.size_bytes,
+                    loaded_text.source_path,
+                    loaded_text.source_sha256,
+                    loaded_text.fb2_sha256,
+                    loaded_text.fb2_bytes,
+                    loaded_text.parser_name,
+                    loaded_text.parser_version,
+                    loaded_text.schema_id,
+                    now,
+                ),
+            )
+        else:
+            connection.execute(
+                "UPDATE text_revisions SET text_jsonl_path = ?, text_jsonl_sha256 = ?, "
+                "text_jsonl_size_bytes = ? WHERE volume_id = ? AND text_revision = ?",
+                (
+                    str(loaded_text.path),
+                    loaded_text.sha256,
+                    loaded_text.size_bytes,
+                    volume_id,
+                    loaded_text.text_revision,
+                ),
+            )
+        connection.execute(
+            "UPDATE text_revisions SET is_current = 0 WHERE volume_id = ?",
+            (volume_id,),
+        )
+        connection.execute(
+            "UPDATE text_revisions SET is_current = 1 "
+            "WHERE volume_id = ? AND text_revision = ?",
+            (volume_id, loaded_text.text_revision),
+        )
+
+        for section in loaded_text.sections.values():
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO sections(
+                    volume_id, text_revision, section_id, section_ordinal,
+                    section_kind, title, title_present, paragraph_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    volume_id,
+                    loaded_text.text_revision,
+                    section["section_id"],
+                    section["section_ordinal"],
+                    section["section_kind"],
+                    section["title"],
+                    section["title_present"],
+                    section["paragraph_count"],
+                ),
+            )
+        for paragraph in loaded_text.paragraphs.values():
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO paragraphs(
+                    volume_id, text_revision, paragraph_id, section_id,
+                    paragraph_ordinal, display_text, tokens_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    volume_id,
+                    loaded_text.text_revision,
+                    paragraph["paragraph_id"],
+                    paragraph["section_id"],
+                    paragraph["paragraph_ordinal"],
+                    paragraph["display_text"],
+                    canonical_json(paragraph["tokens"]),
+                ),
+            )
+        for target in loaded_text.targets.values():
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO targets(
+                    volume_id, text_revision, target_kind, target_id,
+                    section_id, paragraph_id, speech_id, speech_ordinal,
+                    display_text, tokens_json, offset_start, offset_end
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    volume_id,
+                    loaded_text.text_revision,
+                    target["target_kind"],
+                    target["target_id"],
+                    target["section_id"],
+                    target["paragraph_id"],
+                    target["speech_id"],
+                    target["speech_ordinal"],
+                    target["display_text"],
+                    canonical_json(target["tokens"]),
+                    target["offset_start"],
+                    target["offset_end"],
+                ),
+            )
+
+    def import_volume_text(
+        self,
+        *,
+        volume_id: str,
+        volume_number: int,
+        volume_title: str | None = None,
+        source_path: str | Path,
+        member: str | None = None,
+        collection_id: str = "pargoronskie_bajki",
+    ) -> dict[str, Any]:
+        """Parse one FB2 or ZIP source and persist a volume without alignment."""
+        volume_id = validate_identifier(volume_id, "volume_id")
+        collection_id = validate_identifier(collection_id, "collection_id")
+        if isinstance(volume_number, bool) or not isinstance(volume_number, int):
+            raise AnnotationError("volume_number must be an integer")
+        if not 1 <= volume_number <= MAX_COLLECTION_VOLUMES:
+            raise AnnotationError(
+                f"volume_number must be between 1 and {MAX_COLLECTION_VOLUMES}"
+            )
+        volume_title_value = normalize_required_text(
+            volume_title if volume_title is not None else volume_id, "volume_title"
+        )
+        source_path_obj = Path(source_path).expanduser().resolve()
+        if not source_path_obj.is_file():
+            raise AnnotationImportError(f"FB2 source not found: {source_path_obj}")
+        try:
+            records = parse_fb2(source_path_obj, member)
+        except (InputError, OSError, ValueError) as exc:
+            raise AnnotationImportError(f"cannot parse FB2 source {source_path_obj}: {exc}") from exc
+
+        staging_dir = self.workspace / "text" / volume_id
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix=".parse-", suffix=".jsonl", dir=staging_dir, delete=False
+        ) as staging_file:
+            staging_path = Path(staging_file.name)
+        try:
+            write_jsonl(records, str(staging_path))
+            loaded_text = _parse_text_jsonl(staging_path)
+            final_path = staging_dir / f"{loaded_text.text_revision}.jsonl"
+            if final_path.exists():
+                staging_path.unlink(missing_ok=True)
+            else:
+                staging_path.replace(final_path)
+            loaded_text = replace(
+                loaded_text,
+                path=final_path,
+                sha256=sha256_file(final_path),
+                size_bytes=final_path.stat().st_size,
+            )
+        finally:
+            staging_path.unlink(missing_ok=True)
+
+        with self._connection() as connection:
+            now = utc_now()
+            self._store_loaded_text(
+                connection,
+                volume_id=volume_id,
+                collection_id=collection_id,
+                volume_number=volume_number,
+                volume_title=volume_title_value,
+                loaded_text=loaded_text,
+                now=now,
+            )
+            sections = self._section_rows(
+                connection, volume_id=volume_id, text_revision=loaded_text.text_revision
+            )
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "volume_id": volume_id,
+            "volume_number": volume_number,
+            "volume_title": volume_title_value,
+            "text_revision": loaded_text.text_revision,
+            "text_jsonl_path": str(loaded_text.path),
+            "text_jsonl_sha256": loaded_text.sha256,
+            "sections": sections,
+            "paragraphs": len(loaded_text.paragraphs),
+            "targets": len(loaded_text.targets),
+            "source": {
+                "source_path": loaded_text.source_path,
+                "source_sha256": loaded_text.source_sha256,
+                "fb2_sha256": loaded_text.fb2_sha256,
+                "fb2_bytes": loaded_text.fb2_bytes,
+            },
+        }
+
+    @staticmethod
+    def _section_rows(
+        connection: sqlite3.Connection,
+        *,
+        volume_id: str | None = None,
+        text_revision: str | None = None,
+        current_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        query = """
+            SELECT
+                s.volume_id,
+                v.display_number AS volume_number,
+                v.title AS volume_title,
+                s.text_revision,
+                s.section_id,
+                s.section_ordinal,
+                s.section_kind,
+                s.title,
+                s.title_present,
+                s.paragraph_count,
+                (SELECT COUNT(*) FROM targets t
+                 WHERE t.volume_id = s.volume_id
+                   AND t.text_revision = s.text_revision
+                   AND t.section_id = s.section_id) AS target_count
+            FROM sections s
+            JOIN volumes v ON v.volume_id = s.volume_id
+            JOIN text_revisions tr
+              ON tr.volume_id = s.volume_id
+             AND tr.text_revision = s.text_revision
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if current_only:
+            clauses.append("tr.is_current = 1")
+        if volume_id is not None:
+            clauses.append("s.volume_id = ?")
+            params.append(volume_id)
+        if text_revision is not None:
+            clauses.append("s.text_revision = ?")
+            params.append(text_revision)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY v.display_number, s.section_ordinal, s.volume_id, s.section_id"
+        return [
+            {
+                "volume_id": row["volume_id"],
+                "volume_number": row["volume_number"],
+                "volume_title": row["volume_title"],
+                "text_revision": row["text_revision"],
+                "section_id": row["section_id"],
+                "section_ordinal": row["section_ordinal"],
+                "section_kind": row["section_kind"],
+                "title": row["title"],
+                "title_present": bool(row["title_present"]),
+                "paragraph_count": row["paragraph_count"],
+                "target_count": row["target_count"],
+            }
+            for row in connection.execute(query, params).fetchall()
+        ]
+
+    def list_sections(self, *, volume_id: str | None = None) -> list[dict[str, Any]]:
+        if volume_id is not None:
+            volume_id = validate_identifier(volume_id, "volume_id")
+        with self._connection() as connection:
+            return self._section_rows(connection, volume_id=volume_id)
+
     def import_alignment(
         self,
         *,
@@ -2274,140 +2579,15 @@ class AnnotationLibrary:
 
         with self._connection() as connection:
             now = utc_now()
-            connection.execute(
-                """
-                INSERT INTO volumes(
-                    volume_id, collection_id, display_number, title, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(volume_id) DO UPDATE SET
-                    collection_id = excluded.collection_id,
-                    display_number = excluded.display_number,
-                    title = excluded.title,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    volume_id,
-                    collection_id,
-                    volume_number,
-                    volume_title_value,
-                    now,
-                    now,
-                ),
+            self._store_loaded_text(
+                connection,
+                volume_id=volume_id,
+                collection_id=collection_id,
+                volume_number=volume_number,
+                volume_title=volume_title_value,
+                loaded_text=loaded_text,
+                now=now,
             )
-
-            existing_revision = connection.execute(
-                "SELECT * FROM text_revisions WHERE volume_id = ? AND text_revision = ?",
-                (volume_id, loaded_text.text_revision),
-            ).fetchone()
-            if existing_revision is None:
-                connection.execute(
-                    """
-                    INSERT INTO text_revisions(
-                        volume_id, text_revision, is_current, text_jsonl_path,
-                        text_jsonl_sha256, text_jsonl_size_bytes, fb2_source_path,
-                        fb2_source_sha256, fb2_sha256, fb2_bytes, parser_name,
-                        parser_version, schema_id, imported_at
-                    ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        volume_id,
-                        loaded_text.text_revision,
-                        str(loaded_text.path),
-                        loaded_text.sha256,
-                        loaded_text.size_bytes,
-                        loaded_text.source_path,
-                        loaded_text.source_sha256,
-                        loaded_text.fb2_sha256,
-                        loaded_text.fb2_bytes,
-                        loaded_text.parser_name,
-                        loaded_text.parser_version,
-                        loaded_text.schema_id,
-                        now,
-                    ),
-                )
-            else:
-                connection.execute(
-                    "UPDATE text_revisions SET text_jsonl_path = ?, text_jsonl_sha256 = ?, "
-                    "text_jsonl_size_bytes = ? WHERE volume_id = ? AND text_revision = ?",
-                    (
-                        str(loaded_text.path),
-                        loaded_text.sha256,
-                        loaded_text.size_bytes,
-                        volume_id,
-                        loaded_text.text_revision,
-                    ),
-                )
-            connection.execute(
-                "UPDATE text_revisions SET is_current = 0 WHERE volume_id = ?",
-                (volume_id,),
-            )
-            connection.execute(
-                "UPDATE text_revisions SET is_current = 1 "
-                "WHERE volume_id = ? AND text_revision = ?",
-                (volume_id, loaded_text.text_revision),
-            )
-
-            for section in loaded_text.sections.values():
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO sections(
-                        volume_id, text_revision, section_id, section_ordinal,
-                        section_kind, title, title_present, paragraph_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        volume_id,
-                        loaded_text.text_revision,
-                        section["section_id"],
-                        section["section_ordinal"],
-                        section["section_kind"],
-                        section["title"],
-                        section["title_present"],
-                        section["paragraph_count"],
-                    ),
-                )
-            for paragraph in loaded_text.paragraphs.values():
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO paragraphs(
-                        volume_id, text_revision, paragraph_id, section_id,
-                        paragraph_ordinal, display_text, tokens_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        volume_id,
-                        loaded_text.text_revision,
-                        paragraph["paragraph_id"],
-                        paragraph["section_id"],
-                        paragraph["paragraph_ordinal"],
-                        paragraph["display_text"],
-                        canonical_json(paragraph["tokens"]),
-                    ),
-                )
-            for target in loaded_text.targets.values():
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO targets(
-                        volume_id, text_revision, target_kind, target_id,
-                        section_id, paragraph_id, speech_id, speech_ordinal,
-                        display_text, tokens_json, offset_start, offset_end
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        volume_id,
-                        loaded_text.text_revision,
-                        target["target_kind"],
-                        target["target_id"],
-                        target["section_id"],
-                        target["paragraph_id"],
-                        target["speech_id"],
-                        target["speech_ordinal"],
-                        target["display_text"],
-                        canonical_json(target["tokens"]),
-                        target["offset_start"],
-                        target["offset_end"],
-                    ),
-                )
 
             existing_recording = connection.execute(
                 "SELECT * FROM recordings WHERE recording_id = ?", (recording_id,)
@@ -2885,6 +3065,844 @@ class AnnotationLibrary:
             "changed_reviewed_proposals": len(changed_reviewed),
             "audio_sources": list(audio_cache.values()),
         }
+
+    def _configure_recording_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        volume_id: str,
+        recording_id: str,
+        recording_title: str | None,
+        section_ids: Sequence[str],
+        audio_parts: Sequence[str | Path],
+        text_revision: str | None = None,
+        protect_existing_parts: bool = True,
+    ) -> dict[str, Any]:
+        volume_id = validate_identifier(volume_id, "volume_id")
+        recording_id = validate_identifier(recording_id, "recording_id")
+        recording_title_value = normalize_required_text(
+            recording_title if recording_title is not None else recording_id,
+            "recording_title",
+        )
+        volume_row = connection.execute(
+            "SELECT * FROM volumes WHERE volume_id = ?", (volume_id,)
+        ).fetchone()
+        if volume_row is None:
+            raise AnnotationNotFoundError(f"volume not found: {volume_id}")
+        if text_revision is None:
+            revision_row = connection.execute(
+                "SELECT text_revision, text_jsonl_path FROM text_revisions "
+                "WHERE volume_id = ? AND is_current = 1",
+                (volume_id,),
+            ).fetchone()
+        else:
+            revision_row = connection.execute(
+                "SELECT text_revision, text_jsonl_path FROM text_revisions "
+                "WHERE volume_id = ? AND text_revision = ?",
+                (volume_id, text_revision),
+            ).fetchone()
+        if revision_row is None:
+            raise AnnotationNotFoundError(
+                f"text revision not found for volume {volume_id}: {text_revision or 'current'}"
+            )
+        resolved_text_revision = str(revision_row["text_revision"])
+        text_jsonl_path = str(revision_row["text_jsonl_path"])
+
+        cleaned_sections: list[str] = []
+        for raw_section in section_ids:
+            if not isinstance(raw_section, str) or not raw_section.strip():
+                continue
+            cleaned = raw_section.strip()
+            if cleaned not in cleaned_sections:
+                cleaned_sections.append(cleaned)
+        if not cleaned_sections:
+            raise AnnotationError("at least one section must be mapped to the recording")
+        section_rows = connection.execute(
+            "SELECT section_id, section_ordinal, title, section_kind, paragraph_count "
+            "FROM sections WHERE volume_id = ? AND text_revision = ?",
+            (volume_id, resolved_text_revision),
+        ).fetchall()
+        sections_by_id = {row["section_id"]: dict(row) for row in section_rows}
+        unknown_sections = [
+            section_id for section_id in cleaned_sections if section_id not in sections_by_id
+        ]
+        if unknown_sections:
+            raise AnnotationImportError(
+                f"recording section(s) not present in FB2 revision "
+                f"{resolved_text_revision}: {', '.join(unknown_sections)}"
+            )
+        ordered_section_ids = sorted(
+            cleaned_sections,
+            key=lambda section_id: sections_by_id[section_id]["section_ordinal"],
+        )
+
+        if isinstance(audio_parts, (str, bytes)) or not isinstance(audio_parts, Sequence):
+            raise AnnotationError("audio_parts must be a list of local MP3 paths")
+        raw_parts = [str(part).strip() for part in audio_parts if str(part).strip()]
+        if not raw_parts:
+            raise AnnotationError("at least one MP3 part is required")
+
+        existing_recording = connection.execute(
+            "SELECT * FROM recordings WHERE recording_id = ?", (recording_id,)
+        ).fetchone()
+        if existing_recording is not None and existing_recording["volume_id"] != volume_id:
+            raise AnnotationImportError(
+                f"recording {recording_id} is already associated with volume "
+                f"{existing_recording['volume_id']}"
+            )
+
+        audio_cache: dict[str, dict[str, Any]] = {}
+        resolved_parts: list[dict[str, Any]] = []
+        seen_sources: set[str] = set()
+        for position, raw_reference in enumerate(raw_parts, start=1):
+            part_path = Path(raw_reference).expanduser()
+            if not part_path.is_absolute():
+                part_path = (Path.cwd() / part_path).resolve()
+            else:
+                part_path = part_path.resolve()
+            if not part_path.is_file():
+                raise AnnotationError(f"MP3 part not found: {part_path}")
+            source = self._resolve_audio_source(
+                connection, raw_reference, part_path, audio_cache
+            )
+            if source.get("availability") != "available":
+                detail = source.get("error_message") or source.get("availability")
+                raise AnnotationError(
+                    f"cannot use MP3 part {part_path.name}: {detail}"
+                )
+            duration = self._part_duration(source)
+            if duration is None:
+                raise AnnotationError(
+                    f"MP3 part {part_path.name} has no usable duration"
+                )
+            source_id = str(source["source_audio_id"])
+            if source_id in seen_sources:
+                raise AnnotationError(
+                    f"MP3 part {part_path.name} duplicates source {source_id}"
+                )
+            seen_sources.add(source_id)
+            resolved_parts.append(
+                {
+                    "position": position,
+                    "path": str(part_path),
+                    "reference_path": raw_reference,
+                    "file_name": part_path.name,
+                    "source_audio_id": source_id,
+                    "content_sha256": source.get("content_sha256"),
+                    "duration_seconds": duration,
+                    "availability": source.get("availability"),
+                }
+            )
+
+        if protect_existing_parts and existing_recording is not None:
+            existing_part_rows = connection.execute(
+                "SELECT source_audio_id FROM recording_parts WHERE recording_id = ? "
+                "ORDER BY position",
+                (recording_id,),
+            ).fetchall()
+            existing_part_ids = [row["source_audio_id"] for row in existing_part_rows]
+            new_part_ids = [part["source_audio_id"] for part in resolved_parts]
+            has_clips = connection.execute(
+                "SELECT 1 FROM clips WHERE recording_id = ? LIMIT 1",
+                (recording_id,),
+            ).fetchone() is not None
+            if has_clips and existing_part_ids and existing_part_ids != new_part_ids:
+                raise AnnotationError(
+                    f"recording {recording_id} already has aligned clips; "
+                    "choose a new recording_id for another MP3 group"
+                )
+
+        now = utc_now()
+        if existing_recording is None:
+            connection.execute(
+                "INSERT INTO recordings(recording_id, volume_id, title, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (recording_id, volume_id, recording_title_value, now, now),
+            )
+        else:
+            connection.execute(
+                "UPDATE recordings SET title = ?, updated_at = ? WHERE recording_id = ?",
+                (recording_title_value, now, recording_id),
+            )
+        connection.execute(
+            "DELETE FROM recording_sections WHERE recording_id = ?", (recording_id,)
+        )
+        for position, section_id in enumerate(ordered_section_ids, start=1):
+            connection.execute(
+                "INSERT INTO recording_sections("
+                "recording_id, volume_id, text_revision, section_id, position) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (recording_id, volume_id, resolved_text_revision, section_id, position),
+            )
+        connection.execute(
+            "DELETE FROM recording_parts WHERE recording_id = ?", (recording_id,)
+        )
+        for part in resolved_parts:
+            connection.execute(
+                "INSERT INTO recording_parts(recording_id, position, source_audio_id, reference_path) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    recording_id,
+                    part["position"],
+                    part["source_audio_id"],
+                    part["reference_path"],
+                ),
+            )
+        return {
+            "volume_id": volume_id,
+            "volume_number": int(volume_row["display_number"]),
+            "volume_title": str(volume_row["title"]),
+            "text_revision": resolved_text_revision,
+            "text_jsonl_path": text_jsonl_path,
+            "recording_id": recording_id,
+            "recording_title": recording_title_value,
+            "sections": [sections_by_id[section_id] for section_id in ordered_section_ids],
+            "parts": resolved_parts,
+        }
+
+    def configure_recording(
+        self,
+        *,
+        volume_id: str,
+        recording_id: str,
+        recording_title: str | None,
+        section_ids: Sequence[str],
+        audio_parts: Sequence[str | Path],
+        text_revision: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist an ordered MP3 recording and its section mapping before alignment."""
+        with self._connection() as connection:
+            return self._configure_recording_locked(
+                connection,
+                volume_id=volume_id,
+                recording_id=recording_id,
+                recording_title=recording_title,
+                section_ids=section_ids,
+                audio_parts=audio_parts,
+                text_revision=text_revision,
+            )
+
+    @staticmethod
+    def _json_value(raw: str | None, default: Any) -> Any:
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return default
+
+    def _preparation_run_view(
+        self,
+        connection: sqlite3.Connection,
+        row: sqlite3.Row | dict[str, Any],
+    ) -> dict[str, Any]:
+        item = dict(row)
+        selected_section_ids = self._json_value(item["selected_sections_json"], [])
+        if not isinstance(selected_section_ids, list):
+            selected_section_ids = []
+        section_by_id = {
+            section["section_id"]: section
+            for section in self._section_rows(
+                connection,
+                volume_id=item["volume_id"],
+                text_revision=item["text_revision"],
+                current_only=False,
+            )
+        }
+        selected_sections = [
+            section_by_id[section_id]
+            for section_id in selected_section_ids
+            if section_id in section_by_id
+        ]
+        part_rows = connection.execute(
+            "SELECT * FROM preparation_run_parts WHERE run_id = ? ORDER BY position",
+            (item["run_id"],),
+        ).fetchall()
+        parts: list[dict[str, Any]] = []
+        for part_row in part_rows:
+            part = dict(part_row)
+            part["file_name"] = Path(str(part["local_path"])).name
+            part["asr_coverage"] = None
+            if part.get("asr_start_sec") is not None and part.get("asr_end_sec") is not None:
+                start_sec = float(part["asr_start_sec"])
+                end_sec = float(part["asr_end_sec"])
+                part["asr_coverage"] = {
+                    "start_sec": start_sec,
+                    "end_sec": end_sec,
+                    "duration_seconds": max(0.0, end_sec - start_sec),
+                }
+            parts.append(part)
+        alignment = None
+        if (
+            item.get("alignment_run_id")
+            or item.get("alignment_output_path")
+            or item.get("alignment_sha256")
+        ):
+            alignment = {
+                "alignment_run_id": item.get("alignment_run_id"),
+                "output_path": item.get("alignment_output_path"),
+                "metadata_path": item.get("alignment_metadata_path"),
+                "sha256": item.get("alignment_sha256"),
+                "summary": self._json_value(item.get("summary_json"), None),
+            }
+        error = None
+        if item.get("error_message"):
+            error = {
+                "stage": item.get("error_stage"),
+                "source": item.get("error_source"),
+                "message": item.get("error_message"),
+            }
+        return {
+            "schema_version": PREPARATION_RUN_SCHEMA_VERSION,
+            "run_id": item["run_id"],
+            "status": item["status"],
+            "stage": item["stage"],
+            "progress": self._json_value(item.get("progress_json"), {}),
+            "error": error,
+            "attempt_count": item["attempt_count"],
+            "created_at": item["created_at"],
+            "updated_at": item["updated_at"],
+            "started_at": item.get("started_at"),
+            "finished_at": item.get("finished_at"),
+            "volume_id": item["volume_id"],
+            "volume_number": item["volume_number"],
+            "volume_title": item["volume_title"],
+            "text_revision": item["text_revision"],
+            "text_jsonl_path": item["text_jsonl_path"],
+            "recording_id": item["recording_id"],
+            "recording_title": item["recording_title"],
+            "selected_section_ids": selected_section_ids,
+            "selected_sections": selected_sections,
+            "parts": parts,
+            "settings": self._json_value(item["settings_json"], {}),
+            "asr_results": self._json_value(item.get("asr_results_json"), []),
+            "alignment": alignment,
+            "summary": self._json_value(item.get("summary_json"), None),
+            "all_parts_completed": bool(parts)
+            and all(part["status"] == "completed" for part in parts),
+            "queue_query": {
+                "volume_id": item["volume_id"],
+                "recording_id": item["recording_id"],
+            },
+        }
+
+    def create_preparation_run(
+        self,
+        *,
+        volume_id: str,
+        recording_id: str,
+        recording_title: str | None,
+        section_ids: Sequence[str],
+        audio_parts: Sequence[str | Path],
+        settings: dict[str, Any],
+        text_revision: str | None = None,
+        part_ranges: Sequence[dict[str, Any] | None] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a preparation run and its confirmed ordered parts."""
+        if not isinstance(settings, dict):
+            raise AnnotationError("settings must be an object")
+        try:
+            json.dumps(settings, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise AnnotationError(f"settings must be finite JSON values: {exc}") from exc
+
+        with self._connection() as connection:
+            configured = self._configure_recording_locked(
+                connection,
+                volume_id=volume_id,
+                recording_id=recording_id,
+                recording_title=recording_title,
+                section_ids=section_ids,
+                audio_parts=audio_parts,
+                text_revision=text_revision,
+            )
+            if part_ranges is not None and len(part_ranges) != len(configured["parts"]):
+                raise AnnotationError(
+                    "part_ranges must provide one optional range per MP3 part"
+                )
+            ordered_parts: list[dict[str, Any]] = []
+            for index, part in enumerate(configured["parts"]):
+                duration = float(part["duration_seconds"])
+                raw_range = part_ranges[index] if part_ranges is not None else None
+                start_sec = 0.0
+                end_sec = duration
+                if raw_range is not None:
+                    if not isinstance(raw_range, dict):
+                        raise AnnotationError(f"part range {index + 1} must be an object")
+                    start_sec = require_finite_number(
+                        raw_range.get("start_sec", 0.0), f"part range {index + 1} start_sec"
+                    )
+                    end_sec = require_finite_number(
+                        raw_range.get("end_sec", duration), f"part range {index + 1} end_sec"
+                    )
+                if start_sec < 0.0 or end_sec <= start_sec:
+                    raise AnnotationError(
+                        f"part range {index + 1} requires 0 <= start_sec < end_sec"
+                    )
+                if end_sec > duration + 1e-6:
+                    raise AnnotationError(
+                        f"part range {index + 1} end_sec exceeds duration {duration}"
+                    )
+                ordered_parts.append(
+                    {
+                        "position": part["position"],
+                        "source_audio_id": part["source_audio_id"],
+                        "path": part["path"],
+                        "reference_path": part["reference_path"],
+                        "file_name": part["file_name"],
+                        "content_sha256": part["content_sha256"],
+                        "duration_seconds": duration,
+                        "start_sec": start_sec,
+                        "end_sec": end_sec,
+                    }
+                )
+            run_id = stable_preparation_run_id(
+                volume_id=configured["volume_id"],
+                text_revision=configured["text_revision"],
+                recording_id=configured["recording_id"],
+                selected_sections=configured["sections"],
+                parts=[
+                    {
+                        "source_audio_id": part["source_audio_id"],
+                        "content_sha256": part["content_sha256"],
+                        "start_sec": part["start_sec"],
+                        "end_sec": part["end_sec"],
+                    }
+                    for part in ordered_parts
+                ],
+                settings=settings,
+            )
+            now = utc_now()
+            connection.execute(
+                """
+                INSERT INTO preparation_runs(
+                    run_id, volume_id, volume_number, volume_title, text_revision,
+                    text_jsonl_path, recording_id, recording_title,
+                    selected_sections_json, ordered_parts_json, settings_json,
+                    status, stage, progress_json, asr_results_json, attempt_count,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', 'prepared', '{}', '[]', 0, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    volume_number = excluded.volume_number,
+                    volume_title = excluded.volume_title,
+                    text_jsonl_path = excluded.text_jsonl_path,
+                    recording_title = excluded.recording_title,
+                    selected_sections_json = excluded.selected_sections_json,
+                    ordered_parts_json = excluded.ordered_parts_json,
+                    settings_json = excluded.settings_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    run_id,
+                    configured["volume_id"],
+                    configured["volume_number"],
+                    configured["volume_title"],
+                    configured["text_revision"],
+                    configured["text_jsonl_path"],
+                    configured["recording_id"],
+                    configured["recording_title"],
+                    canonical_json([section["section_id"] for section in configured["sections"]]),
+                    canonical_json(ordered_parts),
+                    canonical_json(settings),
+                    now,
+                    now,
+                ),
+            )
+            for part in ordered_parts:
+                connection.execute(
+                    """
+                    INSERT INTO preparation_run_parts(
+                        run_id, position, source_audio_id, reference_path, local_path,
+                        content_sha256, duration_seconds, start_sec, end_sec,
+                        status, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                    ON CONFLICT(run_id, position) DO UPDATE SET
+                        source_audio_id = excluded.source_audio_id,
+                        reference_path = excluded.reference_path,
+                        local_path = excluded.local_path,
+                        content_sha256 = excluded.content_sha256,
+                        duration_seconds = excluded.duration_seconds,
+                        start_sec = excluded.start_sec,
+                        end_sec = excluded.end_sec,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        run_id,
+                        part["position"],
+                        part["source_audio_id"],
+                        part["reference_path"],
+                        part["path"],
+                        part["content_sha256"],
+                        part["duration_seconds"],
+                        part["start_sec"],
+                        part["end_sec"],
+                        now,
+                    ),
+                )
+            row = connection.execute(
+                "SELECT * FROM preparation_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            assert row is not None
+            return self._preparation_run_view(connection, row)
+
+    def get_preparation_run(self, run_id: str) -> dict[str, Any]:
+        run_id = validate_identifier(run_id, "run_id")
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM preparation_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise AnnotationNotFoundError(f"preparation run not found: {run_id}")
+            return self._preparation_run_view(connection, row)
+
+    def list_preparation_runs(
+        self,
+        *,
+        volume_id: str | None = None,
+        recording_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        if max(1, min(limit, 200)) != limit:
+            raise AnnotationError("limit must be between 1 and 200")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if volume_id is not None:
+            clauses.append("volume_id = ?")
+            params.append(validate_identifier(volume_id, "volume_id"))
+        if recording_id is not None:
+            clauses.append("recording_id = ?")
+            params.append(validate_identifier(recording_id, "recording_id"))
+        query = "SELECT * FROM preparation_runs"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated_at DESC, run_id DESC LIMIT ?"
+        params.append(limit)
+        with self._connection() as connection:
+            rows = connection.execute(query, params).fetchall()
+            return [self._preparation_run_view(connection, row) for row in rows]
+
+    def start_preparation_run(
+        self,
+        run_id: str,
+        *,
+        initial_stage: str = "transcribe",
+        allow_completed: bool = False,
+    ) -> dict[str, Any]:
+        run_id = validate_identifier(run_id, "run_id")
+        if initial_stage not in ("transcribe", "align"):
+            raise AnnotationError("initial_stage must be transcribe or align")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM preparation_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if row is None:
+                raise AnnotationNotFoundError(f"preparation run not found: {run_id}")
+            if row["status"] == "running":
+                raise AnnotationError("preparation run is already running")
+            if row["status"] == "completed" and not allow_completed:
+                raise AnnotationError("preparation run is already completed")
+            now = utc_now()
+            connection.execute(
+                """
+                UPDATE preparation_runs SET
+                    status = 'running',
+                    stage = ?,
+                    progress_json = '{}',
+                    error_stage = NULL,
+                    error_source = NULL,
+                    error_message = NULL,
+                    attempt_count = attempt_count + 1,
+                    started_at = ?,
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (initial_stage, now, now, run_id),
+            )
+            updated = connection.execute(
+                "SELECT * FROM preparation_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            assert updated is not None
+            return self._preparation_run_view(connection, updated)
+
+    def update_preparation_progress(
+        self,
+        run_id: str,
+        *,
+        stage: str | None = None,
+        progress: dict[str, Any] | None = None,
+    ) -> None:
+        run_id = validate_identifier(run_id, "run_id")
+        if stage is not None and stage not in ("prepared", "transcribe", "align", "completed"):
+            raise AnnotationError(f"unknown preparation stage: {stage}")
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT status, stage, progress_json FROM preparation_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise AnnotationNotFoundError(f"preparation run not found: {run_id}")
+            effective_stage = stage if stage is not None else row["stage"]
+            effective_progress = (
+                canonical_json(progress)
+                if progress is not None
+                else row["progress_json"]
+            )
+            connection.execute(
+                "UPDATE preparation_runs SET stage = ?, progress_json = ?, updated_at = ? "
+                "WHERE run_id = ?",
+                (effective_stage, effective_progress, utc_now(), run_id),
+            )
+
+    def update_preparation_settings(
+        self,
+        run_id: str,
+        settings: dict[str, Any],
+    ) -> None:
+        run_id = validate_identifier(run_id, "run_id")
+        if not isinstance(settings, dict):
+            raise AnnotationError("settings must be an object")
+        try:
+            encoded = canonical_json(settings)
+        except (TypeError, ValueError) as exc:
+            raise AnnotationError(f"settings must be finite JSON values: {exc}") from exc
+        with self._connection() as connection:
+            updated = connection.execute(
+                "UPDATE preparation_runs SET settings_json = ?, updated_at = ? WHERE run_id = ?",
+                (encoded, utc_now(), run_id),
+            )
+            if not updated.rowcount:
+                raise AnnotationNotFoundError(f"preparation run not found: {run_id}")
+
+    def update_preparation_part(
+        self,
+        run_id: str,
+        position: int,
+        *,
+        status: str,
+        asr_output_path: str | None = None,
+        asr_output_sha256: str | None = None,
+        asr_start_sec: float | None = None,
+        asr_end_sec: float | None = None,
+        model_selector: str | None = None,
+        resolved_revision: str | None = None,
+        cache_hits: int | None = None,
+        cache_misses: int | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        run_id = validate_identifier(run_id, "run_id")
+        if status not in ("pending", "running", "completed", "failed"):
+            raise AnnotationError(f"unknown preparation part status: {status}")
+        with self._connection() as connection:
+            updated = connection.execute(
+                """
+                UPDATE preparation_run_parts SET
+                    status = ?,
+                    asr_output_path = COALESCE(?, asr_output_path),
+                    asr_output_sha256 = COALESCE(?, asr_output_sha256),
+                    asr_start_sec = COALESCE(?, asr_start_sec),
+                    asr_end_sec = COALESCE(?, asr_end_sec),
+                    model_selector = COALESCE(?, model_selector),
+                    resolved_revision = COALESCE(?, resolved_revision),
+                    cache_hits = COALESCE(?, cache_hits),
+                    cache_misses = COALESCE(?, cache_misses),
+                    error_message = ?,
+                    updated_at = ?
+                WHERE run_id = ? AND position = ?
+                """,
+                (
+                    status,
+                    asr_output_path,
+                    asr_output_sha256,
+                    asr_start_sec,
+                    asr_end_sec,
+                    model_selector,
+                    resolved_revision,
+                    cache_hits,
+                    cache_misses,
+                    error_message,
+                    utc_now(),
+                    run_id,
+                    position,
+                ),
+            )
+            if not updated.rowcount:
+                raise AnnotationNotFoundError(
+                    f"preparation run part not found: {run_id} / {position}"
+                )
+
+    def fail_preparation_run(
+        self,
+        run_id: str,
+        *,
+        stage: str,
+        source: str | None,
+        message: str,
+    ) -> None:
+        run_id = validate_identifier(run_id, "run_id")
+        if stage not in ("prepared", "transcribe", "align", "completed"):
+            stage = "transcribe"
+        now = utc_now()
+        with self._connection() as connection:
+            updated = connection.execute(
+                """
+                UPDATE preparation_runs SET
+                    status = 'failed',
+                    stage = ?,
+                    error_stage = ?,
+                    error_source = ?,
+                    error_message = ?,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (stage, stage, source, message, now, now, run_id),
+            )
+            if not updated.rowcount:
+                raise AnnotationNotFoundError(f"preparation run not found: {run_id}")
+
+    def complete_preparation_run(
+        self,
+        run_id: str,
+        *,
+        alignment_run_id: str,
+        alignment_output_path: str,
+        alignment_metadata_path: str | None,
+        alignment_sha256: str,
+        summary: dict[str, Any],
+    ) -> dict[str, Any]:
+        run_id = validate_identifier(run_id, "run_id")
+        now = utc_now()
+        with self._connection() as connection:
+            part_rows = connection.execute(
+                "SELECT * FROM preparation_run_parts WHERE run_id = ? ORDER BY position",
+                (run_id,),
+            ).fetchall()
+            asr_results = [
+                {
+                    "position": row["position"],
+                    "source_audio_id": row["source_audio_id"],
+                    "reference_path": row["reference_path"],
+                    "file_name": Path(row["local_path"]).name,
+                    "output_path": row["asr_output_path"],
+                    "output_sha256": row["asr_output_sha256"],
+                    "asr_start_sec": row["asr_start_sec"],
+                    "asr_end_sec": row["asr_end_sec"],
+                    "model_selector": row["model_selector"],
+                    "resolved_revision": row["resolved_revision"],
+                    "cache_hits": row["cache_hits"],
+                    "cache_misses": row["cache_misses"],
+                }
+                for row in part_rows
+            ]
+            updated = connection.execute(
+                """
+                UPDATE preparation_runs SET
+                    status = 'completed',
+                    stage = 'completed',
+                    progress_json = ?,
+                    error_stage = NULL,
+                    error_source = NULL,
+                    error_message = NULL,
+                    asr_results_json = ?,
+                    alignment_run_id = ?,
+                    alignment_output_path = ?,
+                    alignment_metadata_path = ?,
+                    alignment_sha256 = ?,
+                    summary_json = ?,
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    canonical_json({"stage": "completed", "percent": 100}),
+                    canonical_json(asr_results),
+                    alignment_run_id,
+                    alignment_output_path,
+                    alignment_metadata_path,
+                    alignment_sha256,
+                    canonical_json(summary),
+                    now,
+                    now,
+                    run_id,
+                ),
+            )
+            if not updated.rowcount:
+                raise AnnotationNotFoundError(f"preparation run not found: {run_id}")
+            row = connection.execute(
+                "SELECT * FROM preparation_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            assert row is not None
+            return self._preparation_run_view(connection, row)
+
+    def recover_interrupted_preparation_runs(self) -> int:
+        now = utc_now()
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT run_id, stage FROM preparation_runs WHERE status = 'running'"
+            ).fetchall()
+            for row in rows:
+                connection.execute(
+                    """
+                    UPDATE preparation_runs SET
+                        status = 'failed',
+                        error_stage = ?,
+                        error_source = NULL,
+                        error_message = ?,
+                        finished_at = ?,
+                        updated_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        row["stage"],
+                        "The application restarted while this stage was running. "
+                        "Retry to continue from completed artifacts.",
+                        now,
+                        now,
+                        row["run_id"],
+                    ),
+                )
+            return len(rows)
+
+    def _build_source_catalog_records(
+        self,
+        connection: sqlite3.Connection,
+    ) -> list[dict[str, Any]]:
+        mapping_rows = connection.execute(
+            """
+            SELECT rp.source_audio_id, rp.position, r.recording_id, r.volume_id
+            FROM recording_parts rp
+            JOIN recordings r ON r.recording_id = rp.recording_id
+            ORDER BY rp.source_audio_id, r.volume_id, r.recording_id, rp.position
+            """
+        ).fetchall()
+        mappings: dict[str, list[dict[str, Any]]] = {}
+        for row in mapping_rows:
+            mappings.setdefault(row["source_audio_id"], []).append(
+                {
+                    "recording_id": row["recording_id"],
+                    "volume_id": row["volume_id"],
+                    "position": row["position"],
+                }
+            )
+        source_rows = connection.execute(
+            "SELECT * FROM audio_sources ORDER BY file_name, source_audio_id"
+        ).fetchall()
+        return [
+            source_catalog_record(
+                source=dict(row),
+                recordings=mappings.get(row["source_audio_id"], []),
+            )
+            for row in source_rows
+        ]
+
+    def export_source_catalog(self) -> str:
+        with self._publication_lock():
+            with self._connection() as connection:
+                records = self._build_source_catalog_records(connection)
+            path = save_source_catalog_records(self.manifests_dir, records)
+            return str(path)
 
     def _clip_join_sql(self) -> str:
         return """
@@ -4172,6 +5190,8 @@ class AnnotationLibrary:
     def _publish_manifest_batches(
         self,
         batches: dict[str, list[dict[str, Any]]],
+        *,
+        source_records: Sequence[dict[str, Any]] | None = None,
     ) -> tuple[list[str], list[tuple[Path, bool, bytes | None]]]:
         files: list[str] = []
         backups: list[tuple[Path, bool, bytes | None]] = []
@@ -4185,6 +5205,14 @@ class AnnotationLibrary:
                 backups.append((output_path, existed, previous_bytes))
                 save_review_manifest_records(self.manifests_dir, volume_key, records)
                 files.append(str(output_path))
+            if source_records is not None:
+                output_path = self.manifests_dir / "sources.jsonl"
+                existed = output_path.exists() or output_path.is_symlink()
+                previous_bytes = (
+                    output_path.read_bytes() if existed and output_path.is_file() else None
+                )
+                backups.append((output_path, existed, previous_bytes))
+                save_source_catalog_records(self.manifests_dir, source_records)
         except Exception:
             self._restore_manifest_backups(backups)
             raise
@@ -4490,8 +5518,10 @@ class AnnotationLibrary:
             manifest_batches = self._build_review_manifest_batches(
                 connection, volume_id=clip_row["volume_id"]
             )
+            source_records = self._build_source_catalog_records(connection)
             manifest_files, manifest_backups = self._publish_manifest_batches(
-                manifest_batches
+                manifest_batches,
+                source_records=source_records,
             )
             try:
                 connection.commit()
@@ -4510,6 +5540,7 @@ class AnnotationLibrary:
             "review": updated_detail["review"],
             "proposal_changed": updated_detail["proposal_changed"],
             "manifest_files": manifest_files,
+            "source_catalog_file": str(self.manifests_dir / "sources.jsonl"),
         }
 
     def export_reviews(self, volume_id: str | None = None) -> list[str]:
@@ -4520,7 +5551,11 @@ class AnnotationLibrary:
                 by_volume = self._build_review_manifest_batches(
                     connection, volume_id=volume_id
                 )
-            files, _ = self._publish_manifest_batches(by_volume)
+                source_records = self._build_source_catalog_records(connection)
+            files, _ = self._publish_manifest_batches(
+                by_volume,
+                source_records=source_records,
+            )
             return files
 
     def summary(self) -> dict[str, Any]:

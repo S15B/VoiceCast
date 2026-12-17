@@ -214,6 +214,69 @@ CREATE TABLE IF NOT EXISTS alignment_items (
     FOREIGN KEY (proposal_id) REFERENCES proposals(proposal_id)
 );
 
+CREATE TABLE IF NOT EXISTS preparation_runs (
+    run_id TEXT PRIMARY KEY,
+    volume_id TEXT NOT NULL,
+    volume_number INTEGER NOT NULL,
+    volume_title TEXT NOT NULL,
+    text_revision TEXT NOT NULL,
+    text_jsonl_path TEXT NOT NULL,
+    recording_id TEXT NOT NULL,
+    recording_title TEXT NOT NULL,
+    selected_sections_json TEXT NOT NULL,
+    ordered_parts_json TEXT NOT NULL,
+    settings_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'prepared'
+        CHECK (status IN ('prepared', 'running', 'completed', 'failed')),
+    stage TEXT NOT NULL DEFAULT 'prepared'
+        CHECK (stage IN ('prepared', 'transcribe', 'align', 'completed')),
+    progress_json TEXT NOT NULL DEFAULT '{}',
+    error_stage TEXT,
+    error_source TEXT,
+    error_message TEXT,
+    asr_results_json TEXT NOT NULL DEFAULT '[]',
+    alignment_run_id TEXT,
+    alignment_output_path TEXT,
+    alignment_metadata_path TEXT,
+    alignment_sha256 TEXT,
+    summary_json TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    FOREIGN KEY (volume_id, text_revision)
+        REFERENCES text_revisions(volume_id, text_revision),
+    FOREIGN KEY (recording_id) REFERENCES recordings(recording_id)
+);
+
+CREATE TABLE IF NOT EXISTS preparation_run_parts (
+    run_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    source_audio_id TEXT NOT NULL,
+    reference_path TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    content_sha256 TEXT,
+    duration_seconds REAL,
+    start_sec REAL NOT NULL DEFAULT 0.0,
+    end_sec REAL,
+    asr_start_sec REAL,
+    asr_end_sec REAL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+    asr_output_path TEXT,
+    asr_output_sha256 TEXT,
+    model_selector TEXT,
+    resolved_revision TEXT,
+    cache_hits INTEGER,
+    cache_misses INTEGER,
+    error_message TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, position),
+    FOREIGN KEY (run_id) REFERENCES preparation_runs(run_id),
+    FOREIGN KEY (source_audio_id) REFERENCES audio_sources(source_audio_id)
+);
+
 CREATE TABLE IF NOT EXISTS reviews (
     clip_id TEXT PRIMARY KEY,
     review_revision INTEGER NOT NULL DEFAULT 1,
@@ -315,6 +378,12 @@ CREATE INDEX IF NOT EXISTS idx_proposals_clip
     ON proposals(clip_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_alignment_items_run
     ON alignment_items(alignment_run_id);
+CREATE INDEX IF NOT EXISTS idx_preparation_runs_recording
+    ON preparation_runs(recording_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_preparation_runs_volume
+    ON preparation_runs(volume_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_preparation_run_parts_run
+    ON preparation_run_parts(run_id, position);
 CREATE INDEX IF NOT EXISTS idx_reviews_basis
     ON reviews(basis_proposal_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_identity

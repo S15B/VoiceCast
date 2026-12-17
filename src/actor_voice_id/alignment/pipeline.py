@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from ..artifacts import sha256_file, write_json, write_jsonl
 from .evaluation import (
@@ -30,6 +30,8 @@ def align_records(
     book_records: Sequence[dict[str, Any]],
     asr_documents: Sequence[dict[str, Any]] | dict[str, Any],
     section_ids: Sequence[str] | None = None,
+    *,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Align selected book targets against ordered ASR documents.
 
@@ -38,7 +40,17 @@ def align_records(
     """
     if isinstance(asr_documents, dict):
         asr_documents = [asr_documents]
+
+    def report(**payload: Any) -> None:
+        if progress_callback is not None:
+            progress_callback(dict(payload))
+
     targets, _ = _select_targets(book_records, section_ids)
+    report(
+        phase="targets_selected",
+        targets_total=len(targets),
+        completed_targets=0,
+    )
     if not targets:
         return []
 
@@ -53,6 +65,11 @@ def align_records(
         target.token_end = len(book_tokens)
 
     matches_by_book, anchors = _align_streams(targets, book_tokens, asr_tokens)
+    report(
+        phase="streams_aligned",
+        targets_total=len(targets),
+        completed_targets=0,
+    )
 
     patterns_by_size: dict[int, set[tuple[str, ...]]] = defaultdict(set)
     for target in targets:
@@ -105,6 +122,13 @@ def align_records(
                 unique_anchors=unique_anchors,
             )
         )
+        completed_targets = target_index + 1
+        if completed_targets % 100 == 0 or completed_targets == len(targets):
+            report(
+                phase="evaluating_targets",
+                targets_total=len(targets),
+                completed_targets=completed_targets,
+            )
     return results
 
 
@@ -265,7 +289,12 @@ def align_files(
     output_path: str | Path = "-",
     section_ids: Sequence[str] | None = None,
     metadata_output_path: str | Path | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
+    def report(**payload: Any) -> None:
+        if progress_callback is not None:
+            progress_callback(dict(payload))
+
     book_path_obj = Path(book_path)
     if isinstance(asr_paths, (str, Path)):
         asr_path_objs = [Path(asr_paths)]
@@ -295,14 +324,27 @@ def align_files(
                 "metadata output path must differ from every input and alignment output path"
             )
 
+    report(phase="loading_book")
     book_records = _load_jsonl(book_path_obj)
     asr_documents: list[dict[str, Any]] = []
     asr_inputs: list[dict[str, Any]] = []
-    for asr_path in asr_path_objs:
+    for asr_index, asr_path in enumerate(asr_path_objs, start=1):
+        report(
+            phase="loading_asr",
+            asr_index=asr_index,
+            asr_total=len(asr_path_objs),
+            path=str(asr_path),
+        )
         documents = _load_asr_documents(asr_path)
         asr_documents.extend(documents)
         asr_inputs.append(_asr_input_provenance(asr_path, documents))
-    records = align_records(book_records, asr_documents, section_ids=section_ids)
+    records = align_records(
+        book_records,
+        asr_documents,
+        section_ids=section_ids,
+        progress_callback=progress_callback,
+    )
+    report(phase="writing")
     write_jsonl(records, output_path_str)
     if metadata_path is not None:
         selected_sections, requested_sections = _selected_section_order(book_records, section_ids)
@@ -316,6 +358,7 @@ def align_files(
             output_path=output_path_str,
         )
         write_json(metadata, str(metadata_path))
+    report(phase="completed", targets_total=len(records))
     return records
 
 

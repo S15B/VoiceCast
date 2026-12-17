@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import io
 import json
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from actor_voice_id.annotation import AnnotationLibrary
-from actor_voice_id.annotation.web import AnnotationApplication
+from actor_voice_id.annotation.web import AnnotationApplication, _middle_ellipsis_filename
 from actor_voice_id.artifacts import sha256_file
 
 try:  # pragma: no cover - supports both discovery roots
@@ -243,6 +244,38 @@ class AnnotationWebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(summary["counts"]["active_reviewed"], 1)  # type: ignore[index]
         self.assertEqual(summary["counts"]["active_unreviewed"], 2)  # type: ignore[index]
+
+    def test_target_tables_hide_full_paths_and_middle_truncate_long_filenames(self) -> None:
+        long_name = "1-1-demon-v-shkatulke-chast1-segment-with-extra-long-name.mp3"
+        self.assertEqual(_middle_ellipsis_filename("part-a.mp3"), "part-a.mp3")
+        abbreviated = _middle_ellipsis_filename(long_name)
+        self.assertLessEqual(len(abbreviated), 28)
+        self.assertIn("…", abbreviated)
+        self.assertTrue(abbreviated.startswith("1-1-demon"))
+        self.assertTrue(abbreviated.endswith("long-name.mp3"))
+
+        long_audio = write_tiny_mp3(
+            self.tmp / "long-source-directory" / long_name,
+            seconds=1.0,
+        )
+        alignment_path = write_alignment_jsonl(
+            self.tmp / "long-alignment.jsonl",
+            alignment_rows(long_audio, self.audio_b),
+        )
+        status, _ = self._api_import(alignment_path=alignment_path)
+        self.assertEqual(status, 200)
+        clip_id = self._resolve("sec-0001-p0001")
+
+        status, _, page = self._request("GET", f"/targets/{clip_id}")
+        self.assertEqual(status, 200)
+        text = page.decode("utf-8")
+        self.assertNotIn(str(long_audio.parent), text)
+        self.assertNotIn(str(long_audio), text)
+        expected_span = (
+            f'<span class="mono filename" title="{html.escape(long_name, quote=True)}">'
+            f'{html.escape(abbreviated, quote=True)}</span>'
+        )
+        self.assertGreaterEqual(text.count(expected_span), 2)
 
     def test_review_navigation_preview_and_resume_after_restart(self) -> None:
         status, _ = self._api_import()

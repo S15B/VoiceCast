@@ -8,7 +8,7 @@ import json
 import math
 import time
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -293,6 +293,7 @@ def run_transcription(
     conflict_tolerance_seconds: float = DEFAULT_CONFLICT_TOLERANCE_SECONDS,
     force_refresh: bool = False,
     runtime: RuntimeHooks | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     t_start = time.perf_counter()
     source_path = Path(source_path)
@@ -309,6 +310,20 @@ def run_transcription(
     windows = plan_windows(start_seconds, end_seconds, window_seconds, overlap_seconds)
     effective_start_seconds = windows[0].start_seconds
     effective_end_seconds = windows[-1].end_seconds
+
+    def report(**payload: Any) -> None:
+        if progress_callback is not None:
+            progress_callback(dict(payload))
+
+    report(
+        phase="planned",
+        window_seconds=window_seconds,
+        overlap_seconds=overlap_seconds,
+        windows_total=len(windows),
+        start_sec=effective_start_seconds,
+        end_sec=effective_end_seconds,
+        windows_completed=0,
+    )
     resolved_source_path = source_path.resolve()
     cache_dir = Path(cache_dir)
     model_cache_dir = Path(model_cache_dir)
@@ -319,13 +334,18 @@ def run_transcription(
             raise ValueError("Output path must differ from the source audio path")
 
     if runtime is None:
-        runtime = _build_production_runtime(cpu_threads)
+        runtime = _build_production_runtime(
+            cpu_threads,
+            progress_callback=progress_callback,
+        )
 
     t = time.perf_counter()
+    report(phase="source_hashing", windows_total=len(windows), windows_completed=0)
     source = _source_identity(source_path)
     source_hash_seconds = time.perf_counter() - t
 
     t = time.perf_counter()
+    report(phase="source_probing", windows_total=len(windows), windows_completed=0)
     probe = runtime.probe_source(source_path)
     source_probe_seconds = time.perf_counter() - t
     if probe.usable_duration_seconds is not None:
@@ -340,10 +360,18 @@ def run_transcription(
             )
 
     t = time.perf_counter()
+    report(phase="model_resolving", windows_total=len(windows), windows_completed=0)
     snapshot = runtime.resolve_model(
         model_selector, model_cache_dir, model_dir, model_revision, allow_download
     )
     model_resolution_seconds = time.perf_counter() - t
+    report(
+        phase="model_resolved",
+        windows_total=len(windows),
+        windows_completed=0,
+        resolved_revision=snapshot.resolved_revision,
+        snapshot_dir=snapshot.snapshot_dir,
+    )
     package_versions = runtime.package_versions()
 
     if resolved_output_path is None:
@@ -387,11 +415,25 @@ def run_transcription(
 
     cache_hits = sum(1 for entry in loaded_entries.values() if entry is not None)
     cache_misses = len(windows) - cache_hits
+    report(
+        phase="cache_ready",
+        windows_total=len(windows),
+        windows_completed=0,
+        cache_hits=cache_hits,
+        cache_misses=cache_misses,
+    )
     model_loaded = False
     model = None
     model_load_seconds = 0.0
     if cache_misses > 0:
         t = time.perf_counter()
+        report(
+            phase="model_loading",
+            windows_total=len(windows),
+            windows_completed=0,
+            cache_hits=cache_hits,
+            cache_misses=cache_misses,
+        )
         model = runtime.load_model(snapshot, cpu_threads)
         model_load_seconds = time.perf_counter() - t
         model_loaded = True
@@ -404,6 +446,9 @@ def run_transcription(
     decoded_audio_seconds = 0.0
     cached_decode_seconds = 0.0
     cached_inference_seconds = 0.0
+    windows_completed = 0
+    cache_hits_so_far = 0
+    cache_misses_so_far = 0
 
     for window, key_payload, key, cache_path in cache_plans:
         entry = loaded_entries[window.index]
@@ -445,8 +490,28 @@ def run_transcription(
                     "cached_inference_seconds": cached_inference_window,
                 }
             )
+            windows_completed += 1
+            cache_hits_so_far += 1
+            report(
+                phase="window_completed",
+                window_index=window.index + 1,
+                windows_total=len(windows),
+                windows_completed=windows_completed,
+                cache_hit=True,
+                cache_hits=cache_hits_so_far,
+                cache_misses=cache_misses_so_far,
+            )
             continue
 
+        report(
+            phase="window_started",
+            window_index=window.index + 1,
+            windows_total=len(windows),
+            windows_completed=windows_completed,
+            cache_hit=False,
+            cache_hits=cache_hits_so_far,
+            cache_misses=cache_misses_so_far,
+        )
         t = time.perf_counter()
         audio = runtime.decode_window(source_path, window)
         decode_seconds_window = time.perf_counter() - t
@@ -528,8 +593,26 @@ def run_transcription(
                 "cache_write_seconds": cache_write_seconds_window,
             }
         )
+        windows_completed += 1
+        cache_misses_so_far += 1
+        report(
+            phase="window_completed",
+            window_index=window.index + 1,
+            windows_total=len(windows),
+            windows_completed=windows_completed,
+            cache_hit=False,
+            cache_hits=cache_hits_so_far,
+            cache_misses=cache_misses_so_far,
+        )
 
     t = time.perf_counter()
+    report(
+        phase="reconciling",
+        windows_total=len(windows),
+        windows_completed=len(windows),
+        cache_hits=cache_hits_so_far,
+        cache_misses=cache_misses_so_far,
+    )
     merged_words, merge_stats = merge_window_words(
         window_results,
         effective_start_seconds,
@@ -632,6 +715,14 @@ def run_transcription(
         },
     }
     _atomic_write_json(output_path, document)
+    report(
+        phase="completed",
+        windows_total=len(windows),
+        windows_completed=len(windows),
+        cache_hits=cache_hits,
+        cache_misses=cache_misses,
+        words=len(merged_words),
+    )
 
     return {
         "status": "completed",

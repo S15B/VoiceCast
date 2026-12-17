@@ -293,18 +293,28 @@ def _segments_from_run(run: Sequence[_MatchedToken]) -> list[dict[str, Any]]:
     order: list[str] = []
     for item in run:
         for time_slice in item.match.time_slices:
+            start_sec = max(0.0, float(time_slice.start_sec))
+            end_sec = float(time_slice.end_sec)
+            # Whisper occasionally emits start == end for a word (often a
+            # duplicated short interjection).  Never turn such a match into a
+            # zero-duration clip: retain other valid slices for the target and
+            # let the target become not_found when no positive interval remains.
+            if not (math.isfinite(start_sec) and math.isfinite(end_sec)):
+                continue
+            if end_sec <= start_sec:
+                continue
             if time_slice.audio_file not in by_file:
                 order.append(time_slice.audio_file)
                 by_file[time_slice.audio_file] = [
                     time_slice.file_order,
-                    time_slice.start_sec,
-                    time_slice.end_sec,
+                    start_sec,
+                    end_sec,
                 ]
             else:
                 entry = by_file[time_slice.audio_file]
                 entry[0] = min(int(entry[0]), time_slice.file_order)
-                entry[1] = min(float(entry[1]), time_slice.start_sec)
-                entry[2] = max(float(entry[2]), time_slice.end_sec)
+                entry[1] = min(float(entry[1]), start_sec)
+                entry[2] = max(float(entry[2]), end_sec)
 
     first_seen = {audio_file: index for index, audio_file in enumerate(order)}
     ordered_files = sorted(
@@ -748,7 +758,11 @@ def _evaluate_target(
                 return _not_found(target, "ambiguous_match")
 
     segments = _segments_from_run(run)
-    if not segments:
+    if not segments or any(
+        float(segment["start_sec"]) < 0.0
+        or float(segment["end_sec"]) <= float(segment["start_sec"])
+        for segment in segments
+    ):
         return _not_found(target, "no_reliable_match")
 
     return {

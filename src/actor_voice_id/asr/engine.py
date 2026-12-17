@@ -8,6 +8,7 @@ import importlib.util
 import math
 import os
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +55,13 @@ REQUIRED_DISTRIBUTIONS = (
     "numpy",
     "onnxruntime",
     "huggingface-hub",
+)
+MODEL_ALLOW_PATTERNS = (
+    "config.json",
+    "preprocessor_config.json",
+    "model.bin",
+    "tokenizer.json",
+    "vocabulary.*",
 )
 
 
@@ -155,27 +163,121 @@ def _resolve_model_live(
     model_dir: Path | None,
     requested_revision: str,
     allow_download: bool,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> ModelSnapshot:
     if selector not in MODEL_REPO_IDS:
         raise ModelResolutionError(f"Unsupported model selector: {selector}")
     repo_id = MODEL_REPO_IDS[selector]
     cache_root = model_cache_dir.resolve()
 
+    def report(**payload: Any) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(dict(payload))
+            except Exception:
+                pass
+
     if model_dir is not None:
         snapshot_dir = Path(model_dir).resolve()
         _validate_model_dir(snapshot_dir)
     else:
-        from faster_whisper.utils import download_model
+        from faster_whisper.utils import disabled_tqdm
 
         def get_snapshot(local_only: bool) -> Path:
-            model_path = download_model(
+            from huggingface_hub import snapshot_download
+
+            report(
+                phase="model_cache_check" if local_only else "model_download_started",
+                selector=selector,
+                repo_id=repo_id,
+                revision=requested_revision,
+                cache_dir=str(cache_root),
+            )
+
+            class ProgressTqdm:
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    self.total = kwargs.get("total")
+                    self.n = int(kwargs.get("initial") or 0)
+                    self.unit = str(kwargs.get("unit") or "it")
+                    self.desc = str(kwargs.get("desc") or "Downloading model")
+                    self.format_dict: dict[str, Any] = {"rate": None}
+                    self._lock = threading.Lock()
+
+                def _emit(self) -> None:
+                    with self._lock:
+                        payload = {
+                            "phase": "model_download",
+                            "description": self.desc,
+                            "bytes_done": self.n if self.unit == "B" else None,
+                            "bytes_total": (
+                                self.total
+                                if self.unit == "B" and isinstance(self.total, (int, float))
+                                else None
+                            ),
+                            "items_done": self.n if self.unit != "B" else None,
+                            "items_total": (
+                                self.total
+                                if self.unit != "B" and isinstance(self.total, (int, float))
+                                else None
+                            ),
+                        }
+                    report(**payload)
+
+                def update(self, n: int | float | None = 1) -> bool:
+                    increment = int(n or 0)
+                    with self._lock:
+                        self.n += increment
+                    self._emit()
+                    return True
+
+                def refresh(self) -> None:
+                    self._emit()
+
+                def set_description(self, desc: str | None = None, refresh: bool = True) -> None:
+                    if desc is not None:
+                        self.desc = str(desc)
+                    if refresh:
+                        self._emit()
+
+                def set_description_str(
+                    self, desc: str | None = None, refresh: bool = True
+                ) -> None:
+                    self.set_description(desc, refresh=refresh)
+
+                def set_postfix_str(self, *args: Any, **kwargs: Any) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+                def __enter__(self) -> "ProgressTqdm":
+                    return self
+
+                def __exit__(self, *args: Any) -> bool:
+                    return False
+
+            model_path = snapshot_download(
                 repo_id,
                 cache_dir=str(cache_root),
                 revision=requested_revision,
                 local_files_only=local_only,
+                allow_patterns=list(MODEL_ALLOW_PATTERNS),
+                tqdm_class=(
+                    ProgressTqdm
+                    if not local_only and progress_callback is not None
+                    else disabled_tqdm
+                ),
             )
             found = Path(model_path).resolve()
             _validate_model_dir(found)
+            if not local_only:
+                report(
+                    phase="model_download_complete",
+                    selector=selector,
+                    repo_id=repo_id,
+                    revision=requested_revision,
+                    snapshot_dir=str(found),
+                )
             return found
 
         try:
@@ -201,7 +303,7 @@ def _resolve_model_live(
             f"Requested model revision {requested_revision} but resolved {resolved_revision}"
         )
     model_stat = (snapshot_dir / "model.bin").stat()
-    return ModelSnapshot(
+    snapshot = ModelSnapshot(
         selector=selector,
         repo_id=repo_id,
         requested_revision=requested_revision,
@@ -211,6 +313,15 @@ def _resolve_model_live(
         model_bin_size_bytes=model_stat.st_size,
         model_bin_mtime_ns=model_stat.st_mtime_ns,
     )
+    report(
+        phase="model_ready",
+        selector=selector,
+        repo_id=repo_id,
+        revision=requested_revision,
+        resolved_revision=resolved_revision,
+        snapshot_dir=str(snapshot_dir),
+    )
+    return snapshot
 
 
 def _load_model_live(snapshot: ModelSnapshot, cpu_threads: int) -> Any:
@@ -268,12 +379,32 @@ def _transcribe_window_live(
     )
 
 
-def _build_production_runtime(cpu_threads: int) -> RuntimeHooks:
+def _build_production_runtime(
+    cpu_threads: int,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> RuntimeHooks:
     _require_runtime_packages()
     _configure_native_threads(cpu_threads)
+
+    def resolve_model(
+        selector: str,
+        model_cache_dir: Path,
+        model_dir: Path | None,
+        requested_revision: str,
+        allow_download: bool,
+    ) -> ModelSnapshot:
+        return _resolve_model_live(
+            selector,
+            model_cache_dir,
+            model_dir,
+            requested_revision,
+            allow_download,
+            progress_callback=progress_callback,
+        )
+
     return RuntimeHooks(
         probe_source=_probe_source_live,
-        resolve_model=_resolve_model_live,
+        resolve_model=resolve_model,
         load_model=_load_model_live,
         decode_window=_decode_window_live,
         transcribe_window=_transcribe_window_live,

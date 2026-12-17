@@ -4,6 +4,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from actor_voice_id.asr.engine import (
     ModelResolutionError,
@@ -23,6 +24,53 @@ class EngineTests(unittest.TestCase):
             with self.assertRaises(ModelResolutionError) as ctx:
                 _resolve_model_live("small", Path(tmp), None, "main", False)
             self.assertIn("not present in local cache", str(ctx.exception))
+
+    def test_model_download_reports_byte_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "models"
+            revision = "a" * 40
+            snapshot_dir = cache_dir / "models--Systran--faster-whisper-base" / "snapshots" / revision
+            snapshot_dir.mkdir(parents=True)
+            for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt"):
+                (snapshot_dir / name).write_bytes(b"x")
+            events: list[dict[str, object]] = []
+
+            def fake_snapshot_download(repo_id: str, **kwargs):
+                if kwargs.get("local_files_only"):
+                    raise OSError("not cached")
+                progress_class = kwargs["tqdm_class"]
+                bar = progress_class(
+                    total=1000,
+                    initial=0,
+                    desc="Downloading bytes",
+                    unit="B",
+                )
+                bar.update(250)
+                bar.set_description_str("Download complete")
+                bar.close()
+                return str(snapshot_dir)
+
+            with mock.patch(
+                "huggingface_hub.snapshot_download",
+                side_effect=fake_snapshot_download,
+            ):
+                snapshot = _resolve_model_live(
+                    "base",
+                    cache_dir,
+                    None,
+                    "main",
+                    True,
+                    progress_callback=events.append,
+                )
+            self.assertEqual(snapshot.resolved_revision, revision)
+            phases = [event.get("phase") for event in events]
+            self.assertIn("model_download_started", phases)
+            self.assertIn("model_download", phases)
+            self.assertIn("model_download_complete", phases)
+            progress_event = next(event for event in events if event.get("phase") == "model_download")
+            self.assertEqual(progress_event["bytes_done"], 250)
+            self.assertEqual(progress_event["bytes_total"], 1000)
 
     def test_validate_model_dir_reports_missing_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

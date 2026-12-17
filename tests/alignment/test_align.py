@@ -77,6 +77,75 @@ def _asr(
 
 
 class AlignRecordsTests(unittest.TestCase):
+    def test_zero_duration_asr_word_never_becomes_a_found_segment(self) -> None:
+        records = _book(
+            [
+                (
+                    "sec-0001-p0001",
+                    "Здравствуйте.",
+                    ["здравствуйте"],
+                    [],
+                )
+            ]
+        )
+        asr = _asr([("Здравствуйте.", 2.0, 2.0)])
+
+        result = align_records(records, [asr], section_ids=["sec-0001"])
+
+        self.assertEqual(result[0]["status"], "not_found")
+        self.assertEqual(result[0]["segments"], [])
+        self.assertEqual(result[0]["reason"], "no_reliable_match")
+
+    def test_zero_duration_slice_is_dropped_while_valid_slice_is_kept(self) -> None:
+        records = _book(
+            [
+                (
+                    "sec-0001-p0001",
+                    "Привет, мир.",
+                    ["привет", "мир"],
+                    [],
+                )
+            ]
+        )
+        asr = _asr([("Привет", 1.0, 1.5), ("мир", 1.5, 1.5)])
+
+        result = align_records(records, [asr], section_ids=["sec-0001"])
+
+        self.assertEqual(result[0]["status"], "found")
+        self.assertEqual(
+            result[0]["segments"],
+            [{"audio_file": "part-1.mp3", "start_sec": 1.0, "end_sec": 1.5}],
+        )
+
+    def test_progress_callback_reports_selection_streams_and_evaluation(self) -> None:
+        records = _book(
+            [
+                (
+                    "sec-0001-p0001",
+                    "Ежик в тумане.",
+                    ["ежик", "в", "тумане"],
+                    [],
+                )
+            ]
+        )
+        asr = _asr([("ежик", 1.0, 1.3), ("в", 1.35, 1.5), ("тумане", 1.6, 2.0)])
+        events: list[dict[str, object]] = []
+
+        result = align_records(
+            records,
+            [asr],
+            section_ids=["sec-0001"],
+            progress_callback=events.append,
+        )
+
+        self.assertEqual(result[0]["status"], "found")
+        phases = [event.get("phase") for event in events]
+        self.assertIn("targets_selected", phases)
+        self.assertIn("streams_aligned", phases)
+        self.assertIn("evaluating_targets", phases)
+        evaluated = [event for event in events if event.get("phase") == "evaluating_targets"]
+        self.assertEqual(evaluated[-1]["completed_targets"], 1)
+
     def test_exact_match_normalizes_text_and_emits_required_schema(self) -> None:
         records = _book(
             [

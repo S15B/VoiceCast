@@ -530,6 +530,53 @@ class TranscribeTests(unittest.TestCase):
             )
             self.assertEqual(calls, {"load": 1, "decode": first["windows"], "transcribe": first["windows"]})
 
+    def test_progress_callback_reports_windows_and_cache_hits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path = root / "sample.mp3"
+            source_path.write_bytes(b"synthetic-byte-source")
+            calls: dict[str, int] = {}
+            runtime = self._make_runtime(root, calls, raw_offset_seconds=0.0)
+            common = dict(
+                model_selector="base",
+                model_cache_dir=root / "models",
+                model_dir=root / "model",
+                cache_dir=root / "cache",
+                output_path=root / "out" / "run.json",
+                cpu_threads=2,
+                window_seconds=30.0,
+                overlap_seconds=5.0,
+                runtime=runtime,
+            )
+            first_events: list[dict[str, object]] = []
+            first = run_transcription(
+                source_path, 0.0, 60.0, progress_callback=first_events.append, **common
+            )
+            second_events: list[dict[str, object]] = []
+            second = run_transcription(
+                source_path, 0.0, 60.0, progress_callback=second_events.append, **common
+            )
+
+            self.assertEqual(first["cache_misses"], first["windows"])
+            self.assertEqual(second["cache_hits"], second["windows"])
+            first_phases = [event.get("phase") for event in first_events]
+            self.assertEqual(first_phases[0], "planned")
+            self.assertIn("cache_ready", first_phases)
+            self.assertIn("window_started", first_phases)
+            self.assertIn("window_completed", first_phases)
+            self.assertEqual(first_phases[-1], "completed")
+            first_ready = next(event for event in first_events if event.get("phase") == "cache_ready")
+            self.assertEqual(first_ready["cache_hits"], 0)
+            self.assertEqual(first_ready["cache_misses"], first["windows"])
+            second_ready = next(event for event in second_events if event.get("phase") == "cache_ready")
+            self.assertEqual(second_ready["cache_hits"], second["windows"])
+            self.assertEqual(second_ready["cache_misses"], 0)
+            second_completed = [
+                event for event in second_events if event.get("phase") == "window_completed"
+            ]
+            self.assertEqual(len(second_completed), second["windows"])
+            self.assertTrue(all(event.get("cache_hit") is True for event in second_completed))
+
     def test_quantized_grid_cache_hit_matches_force_refresh_and_preserves_selection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

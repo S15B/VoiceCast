@@ -14,6 +14,9 @@ from typing import Any, Iterable
 
 ANNOTATION_SCHEMA_ID = "speech-processing.annotation-library.v1"
 REVIEW_MANIFEST_SCHEMA_VERSION = 1
+SOURCE_CATALOG_SCHEMA_VERSION = 1
+PREPARATION_RUN_SCHEMA_VERSION = 1
+MAX_COLLECTION_VOLUMES = 6
 DEFAULT_WORKSPACE = Path("data/annotation")
 DEFAULT_MANIFESTS_DIR = Path("manifests")
 DEFAULT_CAST_CREDITS = Path("data/cast/cast_credits.csv")
@@ -139,6 +142,28 @@ def stable_alignment_run_id(
     return "run-" + sha256_text(payload)[:20]
 
 
+def stable_preparation_run_id(
+    *,
+    volume_id: str,
+    text_revision: str,
+    recording_id: str,
+    selected_sections: Iterable[str],
+    parts: Iterable[dict[str, Any]],
+    settings: dict[str, Any],
+) -> str:
+    payload = canonical_json(
+        {
+            "volume_id": volume_id,
+            "text_revision": text_revision,
+            "recording_id": recording_id,
+            "selected_sections": list(selected_sections),
+            "parts": list(parts),
+            "settings": settings,
+        }
+    )
+    return "prep-" + sha256_text(payload)[:20]
+
+
 def stable_audio_source_id(content_sha256: str | None, fallback_path: str) -> str:
     if content_sha256:
         return "aud-" + content_sha256[:16]
@@ -236,12 +261,15 @@ def review_manifest_record(
 ) -> dict[str, Any]:
     return {
         "schema_version": REVIEW_MANIFEST_SCHEMA_VERSION,
+        "source_catalog_file": "../sources.jsonl",
         "clip_id": clip["clip_id"],
         "target_id": clip["target_id"],
         "target_kind": clip["target_kind"],
         "volume_id": clip["volume_id"],
         "text_revision": clip["text_revision"],
         "recording_id": clip["recording_id"],
+        "section_id": clip.get("section_id"),
+        "section_ordinal": clip.get("section_ordinal"),
         "proposal_id": review["basis_proposal_id"],
         "segments": review["segments"],
         "start_trimmed": bool(review.get("start_trimmed", False)),
@@ -273,5 +301,49 @@ def save_review_manifest_records(
     from ..artifacts import write_jsonl
 
     output_path = Path(manifests_dir) / "reviews" / f"{volume_id}.jsonl"
+    write_jsonl(records, str(output_path))
+    return output_path
+
+
+def source_catalog_record(
+    *,
+    source: dict[str, Any],
+    recordings: Iterable[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Build a metadata-only catalog record for one original audio source."""
+    local_path = source.get("local_path")
+    relative_path: str | None = None
+    if isinstance(local_path, str) and local_path:
+        try:
+            relative_path = Path(local_path).resolve().relative_to(Path.cwd().resolve()).as_posix()
+        except ValueError:
+            relative_path = None
+    return {
+        "schema_version": SOURCE_CATALOG_SCHEMA_VERSION,
+        "source_audio_id": source["source_audio_id"],
+        "content_sha256": source.get("content_sha256"),
+        "file_name": source.get("file_name"),
+        "reference_path": source.get("reference_path"),
+        "relative_path": relative_path,
+        "size_bytes": source.get("size_bytes"),
+        "duration_seconds": source.get("duration_seconds"),
+        "container_duration_seconds": source.get("container_duration_seconds"),
+        "codec_name": source.get("codec_name"),
+        "sample_rate": source.get("sample_rate"),
+        "channels": source.get("channels"),
+        "layout": source.get("layout"),
+        "availability": source.get("availability"),
+        "recordings": list(recordings),
+    }
+
+
+def save_source_catalog_records(
+    manifests_dir: str | Path,
+    records: Iterable[dict[str, Any]],
+) -> Path:
+    """Atomically publish the metadata-only source catalog."""
+    from ..artifacts import write_jsonl
+
+    output_path = Path(manifests_dir) / "sources.jsonl"
     write_jsonl(records, str(output_path))
     return output_path
