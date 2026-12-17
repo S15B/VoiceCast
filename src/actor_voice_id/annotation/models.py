@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -15,6 +16,17 @@ ANNOTATION_SCHEMA_ID = "speech-processing.annotation-library.v1"
 REVIEW_MANIFEST_SCHEMA_VERSION = 1
 DEFAULT_WORKSPACE = Path("data/annotation")
 DEFAULT_MANIFESTS_DIR = Path("manifests")
+DEFAULT_CAST_CREDITS = Path("data/cast/cast_credits.csv")
+ROLE_SCOPE_KINDS = ("collection", "story", "scene")
+QUALITY_FLAG_CATALOG: tuple[tuple[str, str], ...] = (
+    ("overlapping_speakers", "Несколько голосов / перекрытие"),
+    ("music", "Музыка"),
+    ("strong_effects", "Сильные эффекты"),
+    ("incomplete_words", "Неполные слова"),
+    ("text_mismatch", "Расхождение с текстом"),
+    ("uncertain_role", "Неуверенная роль"),
+    ("uncertain_actor", "Неуверенный актёр"),
+)
 
 _IDENTIFIER_RE = re.compile(r"^\w[\w.-]{0,127}$", re.UNICODE)
 
@@ -50,6 +62,16 @@ def sha256_text(value: str) -> str:
 
 def sha256_path(value: str) -> str:
     return sha256_text(str(Path(value)))
+
+
+def normalize_label(value: Any) -> str:
+    """Normalize a role, actor, or credit label for matching."""
+    if value is None:
+        return ""
+    normalized = (
+        unicodedata.normalize("NFKC", str(value)).casefold().replace("ё", "е")
+    )
+    return " ".join(normalized.split())
 
 
 def validate_identifier(value: Any, field_name: str) -> str:
@@ -121,6 +143,69 @@ def stable_audio_source_id(content_sha256: str | None, fallback_path: str) -> st
     if content_sha256:
         return "aud-" + content_sha256[:16]
     return "aud-ref-" + sha256_path(fallback_path)[:16]
+
+
+def stable_actor_id(display_name: str) -> str:
+    normalized = normalize_label(display_name)
+    if not normalized:
+        raise AnnotationError("actor display_name is required")
+    return "actor-" + sha256_text(normalized)[:16]
+
+
+def stable_role_id(
+    *,
+    normalized_name: str,
+    scope_kind: str,
+    volume_id: str = "",
+    section_id: str = "",
+    scene_id: str = "",
+) -> str:
+    payload = canonical_json(
+        [normalized_name, scope_kind, volume_id, section_id, scene_id]
+    )
+    return "role-" + sha256_text(payload)[:20]
+
+
+def stable_cast_snapshot_id(content_sha256: str) -> str:
+    return "cast-snap-" + sha256_text(content_sha256)[:16]
+
+
+def stable_cast_credit_id(
+    *,
+    source_sheet: str,
+    excel_row: int | None,
+    item_index: int | None,
+    credited_person: str,
+    raw_item: str,
+) -> str:
+    payload = canonical_json(
+        [
+            source_sheet,
+            excel_row,
+            item_index,
+            normalize_label(credited_person),
+            raw_item,
+        ]
+    )
+    return "credit-" + sha256_text(payload)[:20]
+
+
+def normalize_quality_flags(flags: Iterable[Any]) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    if isinstance(flags, str):
+        flags = [flags]
+    for value in flags:
+        if value is None:
+            continue
+        flag = str(value).strip()
+        if not flag or flag in seen:
+            continue
+        if len(flag) > 128:
+            raise AnnotationError("quality flag is too long (max 128 characters)")
+        normalized.append(flag)
+        seen.add(flag)
+    return normalized
 
 
 def proposal_payload(

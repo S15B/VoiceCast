@@ -37,7 +37,7 @@ from .alignment import (
     align_files,
     build_summary as build_alignment_summary,
 )
-from .annotation.models import DEFAULT_MANIFESTS_DIR, DEFAULT_WORKSPACE
+from .annotation.models import DEFAULT_CAST_CREDITS, DEFAULT_MANIFESTS_DIR, DEFAULT_WORKSPACE
 from .audio.source import AudioDecodeError, DependencyError
 from .text.fb2 import InputError
 from .text.parse import (
@@ -325,6 +325,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Root for generated review JSONL manifests (default: manifests).",
     )
     app.add_argument(
+        "--cast-credits",
+        type=Path,
+        default=None,
+        help=(
+            "Cast credits CSV to import into the directory before serving "
+            f"(default when present: {DEFAULT_CAST_CREDITS})."
+        ),
+    )
+    app.add_argument(
         "--host",
         default="127.0.0.1",
         help="Local interface to bind (default: 127.0.0.1).",
@@ -402,6 +411,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         try:
             library = AnnotationLibrary(args.workspace, args.manifests_dir)
+            cast_path = args.cast_credits
+            if cast_path is None and DEFAULT_CAST_CREDITS.is_file():
+                cast_path = DEFAULT_CAST_CREDITS
+            if cast_path is not None:
+                library.import_cast_credits(cast_path)
             serve(library, host=args.host, port=args.port)
         except (AnnotationError, OSError) as exc:
             print(f"annotation app: error: {exc}", file=sys.stderr)

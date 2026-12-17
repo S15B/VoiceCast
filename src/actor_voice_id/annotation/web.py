@@ -7,6 +7,7 @@ import binascii
 import html
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -225,7 +226,48 @@ mark { background: #ffe28a; color: inherit; padding: 0.02em 0.1em; border-radius
 #review-player { width: 100%; margin-top: 0.6rem; }
 .playback-plan { margin: 0.6rem 0 0; padding-left: 1.2rem; }
 .playback-plan li { margin: 0.2rem 0; }
+.review-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 1rem; align-items: start; margin-top: 0.85rem; }
+.review-main { min-width: 0; }
+.review-main > .panel:first-child, .review-main > h2:first-child { margin-top: 0; }
+.review-sidebar { position: sticky; top: 1rem; display: grid; gap: 0.7rem; }
+.sidebar-panel { margin: 0; padding: 0.85rem; }
+.sidebar-panel h2 { margin: 0 0 0.55rem; font-size: 1.05rem; }
+.sidebar-field { display: grid; gap: 0.2rem; margin-bottom: 0.65rem; }
+.sidebar-field > label { font-size: 0.85rem; font-weight: 700; }
+.combobox { position: relative; }
+.combobox-control { display: flex; align-items: stretch; gap: 0.25rem; }
+.combobox-input { min-width: 0; padding: 0.42rem 0.5rem; font-size: 0.92rem; }
+.combobox-toggle { background: var(--panel); color: var(--accent); border: 1px solid #bfb7a8; padding: 0.35rem 0.5rem; min-width: 2rem; }
+.combobox-list { position: absolute; z-index: 40; left: 0; right: 0; top: calc(100% + 2px); max-height: 240px; overflow-y: auto; background: #fff; border: 1px solid #bfb7a8; border-radius: 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16); padding: 0.1rem; }
+.combobox-list[hidden] { display: none; }
+.combobox-option { display: flex; align-items: stretch; gap: 0.1rem; width: 100%; border-radius: 4px; }
+.combobox-option:hover, .combobox-option.active { background: #eaf2ef; }
+.combobox-option-main { flex: 1; min-width: 0; text-align: left; background: transparent; color: var(--ink); border: 0; border-radius: 4px; padding: 0.22rem 0.35rem; font-size: 0.8rem; line-height: 1.15; font-weight: 500; cursor: pointer; }
+.combobox-pin { background: transparent; color: var(--muted); border: 0; border-radius: 4px; padding: 0.12rem 0.28rem; min-width: 1.35rem; font-size: 0.82rem; line-height: 1.15; cursor: pointer; }
+.combobox-pin[aria-pressed="true"] { color: #a56a00; }
+.combobox-option .combobox-meta { display: block; color: var(--muted); font-size: 0.66rem; line-height: 1.1; font-weight: 400; margin-top: 0; }
+.combobox-empty { padding: 0.25rem 0.35rem; color: var(--muted); font-size: 0.78rem; }
+.picker-hint { color: var(--muted); font-size: 0.86rem; }
+.candidate-box { border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem; margin: 0.55rem 0; max-height: 230px; overflow-y: auto; }
+.candidate-box legend { font-weight: 700; padding: 0 0.3rem; font-size: 0.86rem; }
+.candidate-option { display: flex; gap: 0.5rem; align-items: flex-start; padding: 0.35rem; border-radius: 6px; border: 1px solid transparent; font-size: 0.9rem; }
+.candidate-option:hover { background: #f7f3ea; }
+.candidate-option input { margin-top: 0.25rem; }
+.candidate-meta { display: block; color: var(--muted); font-size: 0.82rem; }
+.candidate-status { color: var(--muted); font-size: 0.88rem; min-height: 1.3rem; }
+.sidebar-details { margin-top: 0.55rem; border-top: 1px solid var(--line); padding-top: 0.55rem; }
+.sidebar-details summary { cursor: pointer; font-weight: 650; font-size: 0.9rem; }
+.sidebar-details .sidebar-field { margin-top: 0.55rem; }
+.sidebar-details .quality-grid { gap: 0.35rem 0.65rem; font-size: 0.86rem; }
+.sidebar-details textarea { min-height: 4rem; }
+.quality-grid { display: flex; gap: 0.75rem 1.15rem; flex-wrap: wrap; }
+.quality-grid label { display: inline-flex; gap: 0.35rem; align-items: center; }
+.cast-stats { display: flex; gap: 0.65rem; flex-wrap: wrap; margin: 0.7rem 0; }
 .disabled-button { opacity: 0.55; pointer-events: none; }
+@media (max-width: 900px) {
+  .review-workspace { grid-template-columns: 1fr; }
+  .review-sidebar { position: static; }
+}
 @media (max-width: 700px) {
   table { display: block; overflow-x: auto; }
   main { padding: 0.8rem; }
@@ -260,6 +302,7 @@ def _page(
       <a href="/library">Библиотека</a>
       <a href="/review">Разметка</a>
       <a href="/queue">Очередь</a>
+      <a href="/cast">Каст</a>
       <a href="/import">Импорт</a>
     </div>
   </header>
@@ -429,6 +472,7 @@ def _render_library(library: AnnotationLibrary, notice: str | None = None) -> by
 манифесты: <span class="mono">{_esc(summary['manifests_dir'])}</span></p>
 <p><a class="button" href="/review">Продолжить разметку</a>
 <a class="button secondary" href="/import">Импортировать выравнивание</a>
+<a class="button secondary" href="/cast">Справочник каста</a>
 <a class="button secondary" href="/queue">Открыть очередь</a></p>
 <div class="grid">
   <div class="stat"><div class="value">{_esc(counts['queue_items'])}</div><div class="label">В активной очереди</div></div>
@@ -437,6 +481,9 @@ def _render_library(library: AnnotationLibrary, notice: str | None = None) -> by
   <div class="stat"><div class="value">{_esc(counts['trimmed'])}</div><div class="label">С обрезанным краем</div></div>
   <div class="stat"><div class="value">{_esc(counts['cross_file'])}</div><div class="label">Через стык файлов</div></div>
   <div class="stat"><div class="value">{_esc(counts['proposal_changed'])}</div><div class="label">Изменённых предложений</div></div>
+  <div class="stat"><div class="value">{_esc(counts['actors'])}</div><div class="label">Актёров в касте</div></div>
+  <div class="stat"><div class="value">{_esc(counts['cast_credits'])}</div><div class="label">Кредитов каста</div></div>
+  <div class="stat"><div class="value">{_esc(counts['roles'])}</div><div class="label">Ролей в справочнике</div></div>
 </div>
 <h2>Тома</h2>
 {volumes_table}
@@ -446,6 +493,139 @@ def _render_library(library: AnnotationLibrary, notice: str | None = None) -> by
 {runs_table}
 """
     return _page("Библиотека", body, notice=notice)
+
+
+def _render_cast(
+    library: AnnotationLibrary,
+    query: dict[str, str],
+    *,
+    notice: str | None = None,
+    error: str | None = None,
+    csv_path: str | None = None,
+) -> bytes:
+    directory = library.cast_summary()
+    search_query = (query.get("q") or "").strip()
+    credits = library.search_cast_credits(query=search_query, limit=200)
+    actors = library.list_actors(query=search_query, limit=60)
+    roles = library.list_roles(limit=200)
+
+    snapshot_html = '<p class="warning">Каст ещё не импортирован. Укажите путь к локальному cast_credits.csv ниже.</p>'
+    if directory["snapshots"]:
+        rows = []
+        for snapshot in directory["snapshots"][:10]:
+            rows.append(
+                "<tr>"
+                f"<td class=\"mono\">{_esc(snapshot['cast_snapshot_id'])}</td>"
+                f"<td class=\"mono\">{_esc(snapshot['source_path'])}</td>"
+                f"<td class=\"mono\">{_esc(snapshot['source_sha256'][:16])}…</td>"
+                f"<td>{_esc(snapshot['row_count'])}</td>"
+                f"<td>{_esc(snapshot['import_count'])}</td>"
+                f"<td class=\"mono\">{_esc(snapshot['last_imported_at'])}</td>"
+                "</tr>"
+            )
+        snapshot_html = (
+            "<table><thead><tr><th>Снимок</th><th>Источник</th><th>SHA-256</th>"
+            "<th>Строк</th><th>Импортов</th><th>Последний импорт</th></tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+
+    credit_rows = []
+    for credit in credits:
+        raw_item = credit["raw_item"]
+        credit_rows.append(
+            "<tr>"
+            f"<td><strong>{_esc(credit['actor_name'])}</strong>"
+            f"<div class=\"muted mono\">{_esc(credit['actor_id'])}</div></td>"
+            f"<td>{_esc(credit['clean_label'])}"
+            f"<div class=\"muted mono\">{_esc(credit['matching_key'])}</div></td>"
+            f"<td class=\"mono\">{_esc(raw_item)}</td>"
+            f"<td>{_esc(credit['provenance'])}"
+            f"<div class=\"muted mono\">{_esc(credit['cast_credit_id'])}</div></td>"
+            "</tr>"
+        )
+    credits_table = (
+        "<table><thead><tr><th>Актёр</th><th>Роль / метка</th><th>Исходная запись</th>"
+        "<th>Провенанс</th></tr></thead><tbody>"
+        + "".join(credit_rows)
+        + "</tbody></table>"
+        if credit_rows
+        else '<p class="muted">Записей каста по этому запросу нет.</p>'
+    )
+
+    actor_rows = []
+    for actor in actors:
+        actor_rows.append(
+            "<tr>"
+            f"<td>{_esc(actor['display_name'])}</td>"
+            f"<td class=\"mono\">{_esc(actor['actor_id'])}</td>"
+            f"<td>{_esc(actor['credit_count'])}</td>"
+            "</tr>"
+        )
+    actors_table = (
+        "<table><thead><tr><th>Актёр</th><th>ID</th><th>Кредитов</th></tr></thead><tbody>"
+        + "".join(actor_rows)
+        + "</tbody></table>"
+        if actor_rows
+        else '<p class="muted">Актёров не найдено.</p>'
+    )
+
+    role_rows = []
+    for role in roles:
+        role_rows.append(
+            "<tr>"
+            f"<td>{_esc(role['display_name'])}"
+            f"<div class=\"muted mono\">{_esc(role['role_id'])}</div></td>"
+            f"<td>{_esc(role['scope_kind'])} · {_esc(role['scope_label'])}</td>"
+            f"<td>{_esc(role['origin'])}</td>"
+            "</tr>"
+        )
+    roles_table = (
+        "<table><thead><tr><th>Роль</th><th>Область</th><th>Источник</th></tr></thead><tbody>"
+        + "".join(role_rows)
+        + "</tbody></table>"
+        if role_rows
+        else '<p class="muted">Сохранённых ролей пока нет: роль создаётся на экране разметки.</p>'
+    )
+
+    path_value = csv_path if csv_path is not None else "data/cast/cast_credits.csv"
+    body = f"""
+<h1>Справочник каста</h1>
+<p class="muted">Импорт локального <span class="mono">cast_credits.csv</span> сохраняет лист, строку, позицию и исходную запись.
+Повторный импорт того же снимка сохраняет ID кредитов, актёров, ролей и уже выставленные метки.</p>
+<div class="cast-stats">
+  {_badge(f"снимков: {len(directory['snapshots'])}", 'info')}
+  {_badge(f"актёров: {directory['actors']}", 'neutral')}
+  {_badge(f"активных кредитов: {directory['credits_active']}", 'neutral')}
+  {_badge(f"меток ролей: {directory['role_labels']}", 'neutral')}
+</div>
+<div class="panel">
+  <h2>Импорт каста</h2>
+  <form class="stack" method="post" action="/cast/import">
+    <div class="field">
+      <label for="cast-csv-path">Путь к cast_credits.csv</label>
+      <input id="cast-csv-path" type="text" name="csv_path" required value="{_esc(path_value)}">
+    </div>
+    <div><button type="submit">Импортировать каст</button></div>
+  </form>
+  {snapshot_html}
+</div>
+<h2>Поиск по кредитам</h2>
+<form class="panel filters" method="get" action="/cast">
+  <div class="field">
+    <label for="cast-query">Актёр, роль или исходная запись</label>
+    <input id="cast-query" type="text" name="q" value="{_esc(search_query)}" placeholder="например: староста">
+  </div>
+  <div><button type="submit">Найти</button></div>
+</form>
+<p class="muted">Показано кредитов: {len(credits)}. Поиск охватывает имя актёра, роль, matching key и исходную запись.</p>
+{credits_table}
+<h2>Актёры</h2>
+{actors_table}
+<h2>Сохранённые роли и области действия</h2>
+{roles_table}
+"""
+    return _page("Каст", body, notice=notice, error=error)
 
 
 def _render_import_form(
@@ -460,15 +640,15 @@ def _render_import_form(
   <div class="two-col">
     <div class="field">
       <label for="volume_id">Volume ID</label>
-      <input id="volume_id" name="volume_id" type="text" required value="{_esc(values.get('volume_id', 'vol-2'))}" placeholder="vol-2">
+      <input id="volume_id" name="volume_id" type="text" required value="{_esc(values.get('volume_id', 'vol-1'))}" placeholder="vol-1">
     </div>
     <div class="field">
       <label for="volume_number">Номер тома</label>
-      <input id="volume_number" name="volume_number" type="number" min="1" required value="{_esc(values.get('volume_number', '2'))}">
+      <input id="volume_number" name="volume_number" type="number" min="1" required value="{_esc(values.get('volume_number', '1'))}">
     </div>
     <div class="field">
       <label for="volume_title">Название тома</label>
-      <input id="volume_title" name="volume_title" type="text" value="{_esc(values.get('volume_title', 'Том 2'))}">
+      <input id="volume_title" name="volume_title" type="text" value="{_esc(values.get('volume_title', 'Паргоронские байки. Том 1'))}">
     </div>
   </div>
   <div class="two-col">
@@ -695,6 +875,11 @@ def _render_segment_table(segments: list[dict[str, Any]], *, raw_segments: list[
     if not segments:
         return '<p class="muted">Интервалов нет.</p>'
     raw_segments = raw_segments or []
+    show_availability = any(
+        str(segment.get("availability") or "—") != "available"
+        for segment in segments
+        if isinstance(segment, dict)
+    )
     rows = []
     for index, segment in enumerate(segments):
         raw = raw_segments[index] if index < len(raw_segments) and isinstance(raw_segments[index], dict) else {}
@@ -702,6 +887,11 @@ def _render_segment_table(segments: list[dict[str, Any]], *, raw_segments: list[
         file_name = segment.get("file_name") or Path(str(audio_file)).name
         source_id = segment.get("source_audio_id") or "—"
         duration = segment.get("duration_seconds")
+        availability_cell = (
+            f"<td>{_esc(segment.get('availability') or '—')}</td>"
+            if show_availability
+            else ""
+        )
         rows.append(
             "<tr>"
             f"<td>{index + 1}</td>"
@@ -710,12 +900,13 @@ def _render_segment_table(segments: list[dict[str, Any]], *, raw_segments: list[
             f"<td class=\"mono\">{_esc(source_id)}</td>"
             f"<td class=\"mono\">{_format_seconds(segment.get('start_sec'))} – {_format_seconds(segment.get('end_sec'))}</td>"
             f"<td>{_format_seconds(duration)}</td>"
-            f"<td>{_esc(segment.get('availability') or '—')}</td>"
+            f"{availability_cell}"
             "</tr>"
         )
+    availability_header = "<th>Доступность</th>" if show_availability else ""
     return (
         "<table class=\"segments\"><thead><tr><th>#</th><th>Файл</th><th>Source ID</th>"
-        "<th>Интервал</th><th>Длительность файла</th><th>Доступность</th></tr></thead><tbody>"
+        f"<th>Интервал</th><th>Длительность файла</th>{availability_header}</tr></thead><tbody>"
         + "".join(rows)
         + "</tbody></table>"
     )
@@ -756,6 +947,274 @@ def _segment_info_lookup(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return lookup
 
 
+def _effective_label_values(
+    detail: dict[str, Any],
+    edited_labels: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    review = detail.get("review") or {}
+    role_id = str(review.get("role_id") or "")
+    values: dict[str, Any] = {
+        "role_choice": f"role:{role_id}" if role_id else "",
+        "actor_id": str(review.get("actor_id") or ""),
+        "role_evidence": str(review.get("role_evidence") or ""),
+        "cast_credit_id": str(review.get("cast_credit_id") or ""),
+        "scene_id": str(review.get("scene_id") or ""),
+        "quality_flags": list(review.get("quality_flags") or []),
+        "custom_quality_flags": "",
+        "notes": str(review.get("notes") or ""),
+    }
+    if edited_labels:
+        values.update(edited_labels)
+    role_choice = str(values.get("role_choice") or "")
+    if role_choice and ":" not in role_choice:
+        role_choice = f"role:{role_choice}"
+    values["role_choice"] = role_choice
+    quality_flags = values.get("quality_flags") or []
+    if isinstance(quality_flags, str):
+        quality_flags = [
+            item.strip()
+            for item in re.split(r"[,\n]+", quality_flags)
+            if item.strip()
+        ]
+    values["quality_flags"] = [str(item).strip() for item in quality_flags if str(item).strip()]
+    return values
+
+
+def _role_option_label(item: dict[str, Any]) -> str:
+    name = str(item.get("name") or item.get("display_name") or "")
+    scope_label = str(item.get("scope_label") or "")
+    if item.get("role_id"):
+        suffix = " · из каста" if item.get("origin") == "cast" else ""
+        return f"{name} · {scope_label}{suffix}"
+    count = item.get("candidate_count")
+    count_text = f" ({count})" if isinstance(count, int) and count else ""
+    scope_hint = f" · {scope_label}" if scope_label else ""
+    return f"{name} · из каста{count_text}{scope_hint}"
+
+
+def _selected_role_option(
+    role_options: list[dict[str, Any]],
+    selected_value: str,
+) -> dict[str, Any] | None:
+    return next(
+        (
+            item
+            for item in role_options
+            if str(item.get("value") or "") == selected_value
+        ),
+        None,
+    )
+
+
+def _render_role_combobox(
+    role_options: list[dict[str, Any]],
+    selected_value: str,
+) -> str:
+    selected = _selected_role_option(role_options, selected_value)
+    display_value = str(selected.get("name") or "") if selected else selected_value
+    selected_meta = (
+        _role_option_label(selected)
+        if selected is not None
+        else ("Текущее значение" if selected_value else "Роль не выбрана")
+    )
+    return (
+        '<div class="combobox" id="role-combobox">'
+        f'<input type="hidden" id="role-value" name="role_id" form="boundary-form" value="{_esc(selected_value)}">'
+        '<div class="combobox-control">'
+        f'<input class="combobox-input" id="role-search" type="text" role="combobox"'
+        ' aria-autocomplete="list" aria-expanded="false" aria-controls="role-listbox"'
+        f' autocomplete="off" placeholder="Поиск роли..." value="{_esc(display_value)}">'
+        '<button type="button" class="combobox-toggle" id="role-toggle" aria-label="Открыть список ролей">▾</button>'
+        '</div>'
+        '<div class="combobox-list" id="role-listbox" role="listbox" hidden></div>'
+        f'<div class="picker-hint" id="role-selected-meta">{_esc(selected_meta)}</div>'
+        '</div>'
+    )
+
+
+def _render_actor_combobox(
+    actors: list[dict[str, Any]],
+    selected_actor_id: str,
+) -> str:
+    selected_actor = next(
+        (
+            actor
+            for actor in actors
+            if str(actor.get("actor_id") or "") == selected_actor_id
+        ),
+        None,
+    )
+    display_value = (
+        str(selected_actor.get("display_name") or "")
+        if selected_actor is not None
+        else selected_actor_id
+    )
+    selected_meta = (
+        "Актёр подтверждён"
+        if selected_actor is not None
+        else ("Текущее значение" if selected_actor_id else "Актёр не подтверждён")
+    )
+    return (
+        '<div class="combobox" id="actor-combobox">'
+        f'<input type="hidden" id="actor-value" name="actor_id" form="boundary-form" value="{_esc(selected_actor_id)}">'
+        '<div class="combobox-control">'
+        f'<input class="combobox-input" id="actor-search" type="text" role="combobox"'
+        ' aria-autocomplete="list" aria-expanded="false" aria-controls="actor-listbox"'
+        f' autocomplete="off" placeholder="Поиск актёра..." value="{_esc(display_value)}">'
+        '<button type="button" class="combobox-toggle" id="actor-toggle" aria-label="Открыть список актёров">▾</button>'
+        '</div>'
+        '<div class="combobox-list" id="actor-listbox" role="listbox" hidden></div>'
+        f'<div class="picker-hint" id="actor-selected-meta">{_esc(selected_meta)}</div>'
+        '</div>'
+    )
+
+
+def _render_cast_candidates(
+    candidates: list[dict[str, Any]],
+    selected_credit_id: str,
+    *,
+    has_role: bool = True,
+) -> str:
+    empty_checked = " checked" if not selected_credit_id else ""
+    options = [
+        '<label class="candidate-option">'
+        f'<input type="radio" name="cast_credit_id" value="" form="boundary-form"{empty_checked}>'
+        '<span><strong>Без кредита каста</strong></span>'
+        "</label>"
+    ]
+    for candidate in candidates:
+        credit_id = str(candidate["cast_credit_id"])
+        checked = " checked" if credit_id == selected_credit_id else ""
+        raw_item = str(candidate.get("raw_item") or "")
+        provenance = str(candidate.get("provenance") or "")
+        options.append(
+            '<label class="candidate-option">'
+            f'<input type="radio" name="cast_credit_id" value="{_esc(credit_id)}"'
+            ' form="boundary-form"'
+            f' data-actor-id="{_esc(candidate.get("actor_id") or "")}"'
+            f' data-actor-name="{_esc(candidate.get("actor_name") or "")}"'
+            f' data-provenance="{_esc(provenance)}"{checked}>'
+            "<span>"
+            f"<strong>{_esc(candidate.get('actor_name') or candidate.get('credited_person') or '')}</strong>"
+            f" — {_esc(candidate.get('clean_label') or '')}"
+            f'<span class="candidate-meta">{_esc(provenance)} · исходно: {_esc(raw_item)}</span>'
+            "</span></label>"
+        )
+    note = ""
+    if not candidates:
+        note = (
+            '<p class="picker-hint">Совпадений в касте нет. Актёра можно подтвердить вручную или оставить неизвестным.</p>'
+            if has_role
+            else '<p class="picker-hint">Выберите роль, чтобы увидеть кандидатов из каста.</p>'
+        )
+    return (
+        '<fieldset class="candidate-box" id="cast-candidates">'
+        '<legend>Кандидаты из каста <span class="muted">(вручную)</span></legend>'
+        + "".join(options)
+        + note
+        + "</fieldset>"
+    )
+
+
+def _render_label_sidebar(
+    detail: dict[str, Any],
+    values: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    *,
+    details_open: bool = False,
+) -> str:
+    options = detail.get("label_options") or {}
+    role_options = list(options.get("roles") or [])
+    actors = list(options.get("actors") or [])
+    scene_suggestions = list(options.get("scene_suggestions") or [])
+    quality_catalog = list(options.get("quality_flags") or [])
+    selected_flags = list(values.get("quality_flags") or [])
+    known_flag_values = {str(item["value"]) for item in quality_catalog}
+
+    flag_inputs = [
+        '<input type="hidden" name="quality_flags_present" value="1" form="boundary-form">',
+        '<input type="hidden" name="quality_flags" value="" form="boundary-form">',
+    ]
+    for item in quality_catalog:
+        flag_value = str(item["value"])
+        checked = " checked" if flag_value in selected_flags else ""
+        flag_inputs.append(
+            '<label>'
+            f'<input type="checkbox" name="quality_flags" value="{_esc(flag_value)}" form="boundary-form"{checked}>'
+            f"{_esc(item['label'])}"
+            f' <span class="mono muted">{_esc(flag_value)}</span>'
+            "</label>"
+        )
+    for flag_value in selected_flags:
+        if flag_value in known_flag_values:
+            continue
+        flag_inputs.append(
+            '<label>'
+            f'<input type="checkbox" name="quality_flags" value="{_esc(flag_value)}" form="boundary-form" checked>'
+            f'{_esc(flag_value)}'
+            "</label>"
+        )
+
+    scene_values = [str(item["scene_id"]) for item in scene_suggestions]
+    current_scene = str(values.get("scene_id") or "")
+    if current_scene and current_scene not in scene_values:
+        scene_values.insert(0, current_scene)
+    datalist_options = "".join(
+        f'<option value="{_esc(scene_id)}"></option>' for scene_id in scene_values
+    )
+    details_open_attr = " open" if details_open else ""
+
+    return f"""
+<aside class="review-sidebar" id="labels-editor" aria-label="Роль, актёр и метки">
+  <div class="panel sidebar-panel">
+    <h2>Роль и актёр</h2>
+    <div class="sidebar-field">
+      <label for="role-search">Роль</label>
+      {_render_role_combobox(role_options, str(values.get("role_choice") or ""))}
+    </div>
+    <div class="sidebar-field">
+      <label for="actor-search">Актёр</label>
+      {_render_actor_combobox(actors, str(values.get("actor_id") or ""))}
+    </div>
+    {_render_cast_candidates(
+        candidates,
+        str(values.get("cast_credit_id") or ""),
+        has_role=bool(str(values.get("role_choice") or "").strip()),
+    )}
+    <p class="candidate-status" id="candidate-status"></p>
+    <div class="sidebar-field">
+      <label for="role-evidence">Основание роли</label>
+      <input form="boundary-form" id="role-evidence" name="role_evidence" type="text" value="{_esc(values.get('role_evidence') or '')}" placeholder="Ремарка или контекст">
+    </div>
+    <p class="picker-hint">Неизвестная роль, актёр или оба значения допустимы. Кредит каста подтверждает актёра вручную.</p>
+  </div>
+  <div class="panel sidebar-panel">
+    <details class="sidebar-details" id="label-details"{details_open_attr}>
+      <summary>Сцена, флаги и заметки</summary>
+      <div class="sidebar-field">
+        <label for="scene-id">Сцена</label>
+        <input form="boundary-form" id="scene-id" name="scene_id" type="text" list="scene-suggestions" value="{_esc(values.get('scene_id') or '')}" placeholder="scene-01">
+        <datalist id="scene-suggestions">{datalist_options}</datalist>
+        <span class="picker-hint">Можно повторять на соседних клипах и частях MP3.</span>
+      </div>
+      <div class="sidebar-field">
+        <label for="custom-quality-flags">Другие флаги (через запятую)</label>
+        <input form="boundary-form" id="custom-quality-flags" name="custom_quality_flags" type="text" value="{_esc(values.get('custom_quality_flags') or '')}" placeholder="custom_flag">
+      </div>
+      <div class="sidebar-field">
+        <label>Флаги качества</label>
+        <div class="quality-grid">{''.join(flag_inputs)}</div>
+      </div>
+      <div class="sidebar-field">
+        <label for="review-notes">Заметки</label>
+        <textarea form="boundary-form" id="review-notes" name="notes" rows="3" placeholder="Локальные заметки">{_esc(values.get('notes') or '')}</textarea>
+      </div>
+    </details>
+  </div>
+</aside>
+"""
+
+
 def _render_boundary_editor(
     detail: dict[str, Any],
     segments: list[dict[str, Any]],
@@ -768,6 +1227,29 @@ def _render_boundary_editor(
 ) -> str:
     clip_id = detail["clip"]["clip_id"]
     lookup = _segment_info_lookup(detail)
+    role_options_json = _json_for_script(
+        list((detail.get("label_options") or {}).get("roles") or [])
+    )
+    actor_options_json = _json_for_script(
+        list((detail.get("label_options") or {}).get("actors") or [])
+    )
+    pinned_roles_json = _json_for_script(
+        list((detail.get("label_options") or {}).get("pinned_roles") or [])
+    )
+    cast_links_json = _json_for_script(
+        list((detail.get("label_options") or {}).get("cast_links") or [])
+    )
+    show_availability = any(
+        str(
+            lookup.get(str(segment.get("source_audio_id") or ""), {}).get(
+                "availability"
+            )
+            or "—"
+        )
+        != "available"
+        for segment in segments
+        if isinstance(segment, dict)
+    )
     rows: list[str] = []
     for index, segment in enumerate(segments):
         segment = segment if isinstance(segment, dict) else {}
@@ -783,6 +1265,11 @@ def _render_boundary_editor(
         )
         start_value = _format_edit_value(segment.get("start_sec"))
         end_value = _format_edit_value(segment.get("end_sec"))
+        availability_cell = (
+            f'<td>{_esc(info.get("availability") or "—")}</td>'
+            if show_availability
+            else ""
+        )
         rows.append(
             f'<tr class="segment-editor-row" data-source-audio-id="{_esc(source_id)}">'
             f'<td>{index + 1}</td>'
@@ -795,12 +1282,13 @@ def _render_boundary_editor(
             f'step="any" min="0"{duration_attr} required value="{_esc(start_value)}"></td>'
             f'<td><input type="number" name="segment_{index}_end_sec" data-field="end" '
             f'step="any" min="0"{duration_attr} required value="{_esc(end_value)}"></td>'
-            f'<td>{_esc(info.get("availability") or "—")}</td>'
+            f"{availability_cell}"
             "</tr>"
         )
+    availability_header = "<th>Доступность</th>" if show_availability else ""
     table_html = (
         '<table class="segments segment-editor"><thead><tr><th>#</th><th>Источник</th>'
-        "<th>Длительность</th><th>Начало, с</th><th>Конец, с</th><th>Доступность</th>"
+        f"<th>Длительность</th><th>Начало, с</th><th>Конец, с</th>{availability_header}"
         "</tr></thead><tbody>"
         + "".join(rows)
         + "</tbody></table>"
@@ -834,7 +1322,7 @@ def _render_boundary_editor(
     )
     script = f"""
 <script>
-(() => {{
+document.addEventListener('DOMContentLoaded', () => {{
   const clipId = {_json_for_script(clip_id)};
   const pageHasError = {_json_for_script(has_error)};
   const player = document.getElementById('review-player');
@@ -843,6 +1331,25 @@ def _render_boundary_editor(
   const contextInput = document.getElementById('context-seconds');
   const rows = Array.from(document.querySelectorAll('.segment-editor-row'));
   const SCROLL_KEY = 'annotation-review-scroll';
+  const castRoleOptions = {role_options_json};
+  const castActorOptions = {actor_options_json};
+  const initialPinnedRoleKeys = {pinned_roles_json};
+  const castLinks = {cast_links_json};
+  let pinnedRoleKeys = [...initialPinnedRoleKeys];
+  const roleCombobox = document.getElementById('role-combobox');
+  const roleValue = document.getElementById('role-value');
+  const roleSearch = document.getElementById('role-search');
+  const roleToggle = document.getElementById('role-toggle');
+  const roleListbox = document.getElementById('role-listbox');
+  const roleSelectedMeta = document.getElementById('role-selected-meta');
+  const actorCombobox = document.getElementById('actor-combobox');
+  const actorValue = document.getElementById('actor-value');
+  const actorSearch = document.getElementById('actor-search');
+  const actorToggle = document.getElementById('actor-toggle');
+  const actorListbox = document.getElementById('actor-listbox');
+  const actorSelectedMeta = document.getElementById('actor-selected-meta');
+  const castCandidatesEl = document.getElementById('cast-candidates');
+  const candidateStatus = document.getElementById('candidate-status');
   const roleLabels = {{
     clip: 'Клип',
     context_before: 'Контекст до',
@@ -971,7 +1478,609 @@ def _render_boundary_editor(
   player.addEventListener('error', () => {{
     statusEl.textContent = 'Не удалось воспроизвести подготовленный WAV.';
   }});
-}})();
+
+  function normalizedLabel(value) {{
+    return String(value || '')
+      .normalize('NFKC')
+      .toLocaleLowerCase()
+      .replace(/ё/g, 'е')
+      .replace(/\\s+/g, ' ')
+      .trim();
+  }}
+
+  const actorRoleKeys = new Map();
+  const roleActorIds = new Map();
+  for (const link of castLinks) {{
+    const actorId = link.actor_id || '';
+    const roleKey = link.role_key || '';
+    if (!actorId || !roleKey) continue;
+    if (!actorRoleKeys.has(actorId)) actorRoleKeys.set(actorId, new Set());
+    actorRoleKeys.get(actorId).add(roleKey);
+    if (!roleActorIds.has(roleKey)) roleActorIds.set(roleKey, new Set());
+    roleActorIds.get(roleKey).add(actorId);
+  }}
+
+  const roleItems = [{{ value: '', name: '', normalizedName: '', meta: 'Роль не выбрана', searchText: normalizedLabel('роль не указана'), baseOrder: -1 }}];
+  for (const [index, item] of castRoleOptions.entries()) {{
+    const name = item.name || item.display_name || '';
+    const scope = item.scope_label || '';
+    const isSaved = Boolean(item.role_id);
+    const origin = isSaved
+      ? (item.origin === 'cast' ? 'Сохранённая роль · из каста' : 'Сохранённая роль')
+      : 'Из каста';
+    const count = !isSaved && item.candidate_count ? ` (${{item.candidate_count}})` : '';
+    const metaParts = [`${{origin}}${{count}}`];
+    if (scope) metaParts.push(scope);
+    roleItems.push({{
+      value: item.value || '',
+      name: name,
+      normalizedName: item.normalized_name || normalizedLabel(name),
+      meta: metaParts.join(' · '),
+      searchText: normalizedLabel(`${{name}} ${{scope}} ${{origin}}`),
+      baseOrder: index
+    }});
+  }}
+
+  const actorItems = [{{ value: '', name: '', meta: 'Актёр не подтверждён', searchText: normalizedLabel('актер не подтвержден') }}];
+  for (const actor of castActorOptions) {{
+    const name = actor.display_name || '';
+    const count = typeof actor.credit_count === 'number' ? `Кредитов: ${{actor.credit_count}}` : 'Актёр каста';
+    const meta = actor.source_priority ? `Основной состав · ${{count}}` : count;
+    actorItems.push({{
+      value: actor.actor_id || '',
+      name: name,
+      meta: meta,
+      searchText: normalizedLabel(name)
+    }});
+  }}
+
+  function sortRoleItems() {{
+    const empty = roleItems[0];
+    const rest = roleItems.slice(1);
+    const pinOrder = new Map(pinnedRoleKeys.map((key, index) => [key, index]));
+    rest.sort((left, right) => {{
+      const leftPinned = pinOrder.has(left.normalizedName);
+      const rightPinned = pinOrder.has(right.normalizedName);
+      if (leftPinned && rightPinned) {{
+        return pinOrder.get(left.normalizedName) - pinOrder.get(right.normalizedName)
+          || left.baseOrder - right.baseOrder;
+      }}
+      if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
+      return left.baseOrder - right.baseOrder;
+    }});
+    roleItems.length = 0;
+    roleItems.push(empty, ...rest);
+  }}
+
+  sortRoleItems();
+
+  let activeRoleKey = '';
+  let activeActorId = '';
+  let roleListQuery = '';
+
+  function visibleRoleItems() {{
+    if (!activeActorId) return roleItems;
+    const allowed = actorRoleKeys.get(activeActorId) || new Set();
+    return roleItems.filter((item) => !item.value || allowed.has(item.normalizedName));
+  }}
+
+  function visibleActorItems() {{
+    if (!activeRoleKey) return actorItems;
+    const allowed = roleActorIds.get(activeRoleKey) || new Set();
+    return actorItems.filter((item) => !item.value || allowed.has(item.value));
+  }}
+
+  let roleCommittedValue = roleValue ? roleValue.value : '';
+  let roleCommittedLabel = roleSearch ? roleSearch.value : '';
+  let roleCommittedMeta = roleSelectedMeta ? roleSelectedMeta.textContent : 'Роль не выбрана';
+  let roleCommittedItem = roleItems.find((item) => item.value === roleCommittedValue) || null;
+  if (roleCommittedValue && !roleCommittedItem) {{
+    roleCommittedItem = {{
+      value: roleCommittedValue,
+      name: roleCommittedLabel || roleCommittedValue,
+      normalizedName: normalizedLabel(roleCommittedLabel || roleCommittedValue),
+      meta: roleCommittedMeta || 'Текущее значение',
+      searchText: normalizedLabel(`${{roleCommittedLabel}} ${{roleCommittedValue}}`),
+      baseOrder: roleItems.length
+    }};
+    roleItems.push(roleCommittedItem);
+  }}
+  if (!roleCommittedValue) roleCommittedItem = roleItems[0];
+
+  let actorCommittedValue = actorValue ? actorValue.value : '';
+  let actorCommittedLabel = actorSearch ? actorSearch.value : '';
+  let actorCommittedMeta = actorSelectedMeta ? actorSelectedMeta.textContent : 'Актёр не подтверждён';
+  let actorCommittedItem = actorItems.find((item) => item.value === actorCommittedValue) || null;
+  if (actorCommittedValue && !actorCommittedItem) {{
+    actorCommittedItem = {{
+      value: actorCommittedValue,
+      name: actorCommittedLabel || actorCommittedValue,
+      meta: actorCommittedMeta || 'Текущее значение',
+      searchText: normalizedLabel(`${{actorCommittedLabel}} ${{actorCommittedValue}}`)
+    }};
+    actorItems.push(actorCommittedItem);
+  }}
+  if (!actorCommittedValue) actorCommittedItem = actorItems[0];
+  activeRoleKey = roleCommittedItem ? roleCommittedItem.normalizedName || '' : '';
+  activeActorId = actorCommittedValue || '';
+
+  function appendComboboxOption(listbox, item, selectedValue, onSelect, pinHandler) {{
+    const wrapper = document.createElement('div');
+    wrapper.className = 'combobox-option';
+    wrapper.setAttribute('role', 'option');
+    if (item.value === selectedValue) wrapper.classList.add('active');
+    const mainButton = document.createElement('button');
+    mainButton.type = 'button';
+    mainButton.className = 'combobox-option-main';
+    const title = document.createElement('span');
+    title.textContent = item.value ? item.name : '— не выбрано —';
+    mainButton.appendChild(title);
+    if (item.meta) {{
+      const meta = document.createElement('span');
+      meta.className = 'combobox-meta';
+      meta.textContent = item.meta;
+      mainButton.appendChild(meta);
+    }}
+    mainButton.addEventListener('click', () => onSelect(item));
+    wrapper.appendChild(mainButton);
+    if (pinHandler && item.value) {{
+      const isPinned = pinnedRoleKeys.includes(item.normalizedName);
+      const pinButton = document.createElement('button');
+      pinButton.type = 'button';
+      pinButton.className = 'combobox-pin';
+      pinButton.textContent = isPinned ? '★' : '☆';
+      pinButton.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+      pinButton.setAttribute('aria-label', isPinned ? 'Открепить роль' : 'Закрепить роль');
+      pinButton.title = isPinned ? 'Открепить роль' : 'Закрепить роль';
+      pinButton.addEventListener('click', (event) => {{
+        event.preventDefault();
+        event.stopPropagation();
+        pinHandler(item);
+      }});
+      wrapper.appendChild(pinButton);
+    }}
+    listbox.appendChild(wrapper);
+  }}
+
+  function renderComboboxList(
+    listbox,
+    items,
+    query,
+    selectedValue,
+    onSelect,
+    pinHandler,
+    contextEmptyMessage
+  ) {{
+    if (!listbox) return;
+    listbox.replaceChildren();
+    const normalizedQuery = normalizedLabel(query);
+    const matches = items.filter((item) => !normalizedQuery || item.searchText.includes(normalizedQuery));
+    if (!matches.length) {{
+      const empty = document.createElement('div');
+      empty.className = 'combobox-empty';
+      empty.textContent = 'Ничего не найдено';
+      listbox.appendChild(empty);
+      return;
+    }}
+    for (const item of matches) appendComboboxOption(listbox, item, selectedValue, onSelect, pinHandler);
+    if (contextEmptyMessage && !matches.some((item) => Boolean(item.value))) {{
+      const note = document.createElement('div');
+      note.className = 'combobox-empty';
+      note.textContent = contextEmptyMessage;
+      listbox.appendChild(note);
+    }}
+  }}
+
+  function closeList(listbox, input) {{
+    if (listbox) listbox.hidden = true;
+    if (input) input.setAttribute('aria-expanded', 'false');
+  }}
+
+  function openList(listbox, input) {{
+    if (listbox) listbox.hidden = false;
+    if (input) input.setAttribute('aria-expanded', 'true');
+  }}
+
+  function moveActiveOption(listbox, delta) {{
+    if (!listbox) return;
+    const options = Array.from(listbox.querySelectorAll('.combobox-option'));
+    if (!options.length) return;
+    let index = options.findIndex((option) => option.classList.contains('active'));
+    index = index < 0 ? (delta > 0 ? 0 : options.length - 1) : index + delta;
+    index = Math.max(0, Math.min(options.length - 1, index));
+    options.forEach((option) => option.classList.remove('active'));
+    options[index].classList.add('active');
+    options[index].scrollIntoView({{ block: 'nearest' }});
+  }}
+
+  function restoreRoleInput() {{
+    if (!roleSearch) return;
+    roleSearch.value = roleCommittedValue ? roleCommittedLabel : '';
+    if (roleSelectedMeta) {{
+      roleSelectedMeta.textContent = roleCommittedValue
+        ? (roleCommittedItem ? roleCommittedItem.meta : roleCommittedMeta)
+        : 'Роль не выбрана';
+    }}
+  }}
+
+  function restoreActorInput() {{
+    if (!actorSearch) return;
+    actorSearch.value = actorCommittedValue ? actorCommittedLabel : '';
+    if (actorSelectedMeta) {{
+      actorSelectedMeta.textContent = actorCommittedValue
+        ? (actorCommittedItem ? actorCommittedItem.meta : actorCommittedMeta)
+        : 'Актёр не подтверждён';
+    }}
+  }}
+
+  function renderCandidateList(items, emptyMessage) {{
+    if (!castCandidatesEl) return;
+    const checked = castCandidatesEl.querySelector('input[name="cast_credit_id"]:checked');
+    const currentCredit = checked ? checked.value : '';
+    castCandidatesEl.replaceChildren();
+    const legend = document.createElement('legend');
+    legend.textContent = 'Кандидаты из каста (вручную)';
+    castCandidatesEl.appendChild(legend);
+
+    function appendCandidate(creditId, actorId, actorName, title, meta, isChecked) {{
+      const label = document.createElement('label');
+      label.className = 'candidate-option';
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'cast_credit_id';
+      input.setAttribute('form', 'boundary-form');
+      input.value = creditId;
+      input.checked = isChecked;
+      if (actorId) input.dataset.actorId = actorId;
+      if (actorName) input.dataset.actorName = actorName;
+      if (meta) input.dataset.provenance = meta;
+      const content = document.createElement('span');
+      const strong = document.createElement('strong');
+      strong.textContent = title;
+      content.appendChild(strong);
+      if (meta) {{
+        const metaEl = document.createElement('span');
+        metaEl.className = 'candidate-meta';
+        metaEl.textContent = meta;
+        content.appendChild(metaEl);
+      }}
+      label.appendChild(input);
+      label.appendChild(content);
+      castCandidatesEl.appendChild(label);
+    }}
+
+    appendCandidate('', '', '', 'Без кредита каста', '', !currentCredit);
+    let foundCurrent = false;
+    for (const item of items || []) {{
+      const creditId = item.cast_credit_id || '';
+      const isCurrent = Boolean(currentCredit && creditId === currentCredit);
+      if (isCurrent) foundCurrent = true;
+      appendCandidate(
+        creditId,
+        item.actor_id || '',
+        item.actor_name || item.credited_person || '',
+        `${{item.actor_name || item.credited_person || ''}} — ${{item.clean_label || ''}}`,
+        `${{item.provenance || ''}} · исходно: ${{item.raw_item || ''}}`,
+        isCurrent
+      );
+    }}
+    if (currentCredit && !foundCurrent) {{
+      const first = castCandidatesEl.querySelector('input[name="cast_credit_id"][value=""]');
+      if (first) first.checked = true;
+    }}
+    if (!(items || []).length) {{
+      const note = document.createElement('p');
+      note.className = 'picker-hint';
+      note.textContent = emptyMessage || 'Совпадений в касте нет. Актёра можно подтвердить вручную или оставить неизвестным.';
+      castCandidatesEl.appendChild(note);
+    }}
+  }}
+
+  function applyActorToCreditState() {{
+    if (!castCandidatesEl) return;
+    const checked = castCandidatesEl.querySelector('input[name="cast_credit_id"]:checked');
+    if (checked && checked.value && checked.dataset.actorId !== actorCommittedValue) {{
+      const empty = castCandidatesEl.querySelector('input[name="cast_credit_id"][value=""]');
+      if (empty) empty.checked = true;
+      if (candidateStatus) {{
+        candidateStatus.textContent = actorCommittedValue
+          ? 'Выбран другой актёр: кредит каста снят.'
+          : 'Актёр не подтверждён: кредит каста снят.';
+      }}
+    }}
+  }}
+
+  function clearRoleSelection() {{
+    roleCommittedItem = roleItems[0];
+    roleCommittedValue = '';
+    roleCommittedLabel = '';
+    roleCommittedMeta = 'Роль не выбрана';
+    activeRoleKey = '';
+    if (roleValue) roleValue.value = '';
+    if (roleSearch) roleSearch.value = '';
+    if (roleSelectedMeta) roleSelectedMeta.textContent = 'Роль не выбрана';
+    renderCandidateList([], 'Выберите роль, чтобы увидеть кандидатов из каста.');
+    if (candidateStatus) candidateStatus.textContent = '';
+    closeList(roleListbox, roleSearch);
+  }}
+
+  function clearActorSelection() {{
+    actorCommittedItem = actorItems[0];
+    actorCommittedValue = '';
+    actorCommittedLabel = '';
+    actorCommittedMeta = 'Актёр не подтверждён';
+    activeActorId = '';
+    if (actorValue) actorValue.value = '';
+    if (actorSearch) actorSearch.value = '';
+    if (actorSelectedMeta) actorSelectedMeta.textContent = 'Актёр не подтверждён';
+    closeList(actorListbox, actorSearch);
+  }}
+
+  function commitActor(item, fromCredit) {{
+    actorCommittedItem = item;
+    actorCommittedValue = item.value;
+    actorCommittedLabel = item.name;
+    actorCommittedMeta = item.meta;
+    activeActorId = item.value;
+    if (actorValue) actorValue.value = item.value;
+    if (actorSearch) actorSearch.value = item.value ? item.name : '';
+    if (actorSelectedMeta) actorSelectedMeta.textContent = item.value ? 'Актёр подтверждён' : 'Актёр не подтверждён';
+    closeList(actorListbox, actorSearch);
+    if (!fromCredit) applyActorToCreditState();
+    if (activeActorId && activeRoleKey) {{
+      const actorRoles = actorRoleKeys.get(activeActorId) || new Set();
+      if (!actorRoles.has(activeRoleKey)) clearRoleSelection();
+    }}
+  }}
+
+  function commitActorById(actorId, actorName) {{
+    let item = actorItems.find((candidate) => candidate.value === actorId);
+    if (!item && actorId) {{
+      item = {{
+        value: actorId,
+        name: actorName || actorId,
+        meta: 'Подтверждён по кредиту каста',
+        searchText: normalizedLabel(`${{actorName}} ${{actorId}}`)
+      }};
+      actorItems.push(item);
+    }}
+    if (item) commitActor(item, true);
+  }}
+
+  function loadCandidatesForRole(roleValueText) {{
+    if (!roleValueText) {{
+      renderCandidateList([], 'Выберите роль, чтобы увидеть кандидатов из каста.');
+      if (candidateStatus) candidateStatus.textContent = '';
+      return;
+    }}
+    if (roleValueText.startsWith('role:')) {{
+      fetchCandidates({{ role_id: roleValueText.slice('role:'.length) }});
+    }} else if (roleValueText.startsWith('cast:')) {{
+      fetchCandidates({{ role_key: roleValueText.slice('cast:'.length) }});
+    }} else {{
+      fetchCandidates({{ role_name: roleValueText }});
+    }}
+  }}
+
+  function commitRole(item) {{
+    roleCommittedItem = item;
+    roleCommittedValue = item.value;
+    roleCommittedLabel = item.value ? item.name : '';
+    roleCommittedMeta = item.meta;
+    activeRoleKey = item.normalizedName || '';
+    if (roleValue) roleValue.value = item.value;
+    if (roleSearch) roleSearch.value = roleCommittedLabel;
+    if (roleSelectedMeta) roleSelectedMeta.textContent = item.value ? item.meta : 'Роль не выбрана';
+    closeList(roleListbox, roleSearch);
+    if (activeRoleKey && activeActorId) {{
+      const roleActors = roleActorIds.get(activeRoleKey) || new Set();
+      if (!roleActors.has(activeActorId)) clearActorSelection();
+    }}
+    loadCandidatesForRole(item.value);
+  }}
+
+  async function toggleRolePin(item) {{
+    if (!item.normalizedName) return;
+    const willPin = !pinnedRoleKeys.includes(item.normalizedName);
+    try {{
+      const response = await fetch('/api/role-pins', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{role_key: item.normalizedName, pinned: willPin}})
+      }});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Не удалось изменить закрепление роли');
+      pinnedRoleKeys = data.pinned_roles || [];
+      sortRoleItems();
+      if (candidateStatus) {{
+        candidateStatus.textContent = willPin
+          ? `Роль закреплена: ${{item.name}}`
+          : `Роль откреплена: ${{item.name}}`;
+      }}
+      renderComboboxList(
+        roleListbox,
+        visibleRoleItems(),
+        roleListQuery,
+        roleCommittedValue,
+        commitRole,
+        toggleRolePin,
+        activeActorId ? 'У выбранного актёра нет ролей в касте.' : ''
+      );
+      openList(roleListbox, roleSearch);
+    }} catch (error) {{
+      if (candidateStatus) candidateStatus.textContent = error.message || String(error);
+    }}
+  }}
+
+  async function fetchCandidates(params) {{
+    if (!candidateStatus) return;
+    candidateStatus.textContent = 'Ищем кандидатов в касте…';
+    try {{
+      const response = await fetch(`/api/cast/candidates?${{new URLSearchParams(params).toString()}}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Не удалось получить кандидатов каста');
+      const items = data.items || [];
+      renderCandidateList(items);
+      candidateStatus.textContent = items.length
+        ? `Кандидатов: ${{items.length}}. Выберите кредит для подтверждения актёра.`
+        : '';
+    }} catch (error) {{
+      renderCandidateList([], error.message || String(error));
+      candidateStatus.textContent = error.message || String(error);
+    }}
+  }}
+
+  function showRoleList(query) {{
+    roleListQuery = query || '';
+    renderComboboxList(
+      roleListbox,
+      visibleRoleItems(),
+      roleListQuery,
+      roleCommittedValue,
+      commitRole,
+      toggleRolePin,
+      activeActorId ? 'У выбранного актёра нет ролей в касте.' : ''
+    );
+  }}
+
+  function showActorList(query) {{
+    renderComboboxList(
+      actorListbox,
+      visibleActorItems(),
+      query || '',
+      actorCommittedValue,
+      (item) => commitActor(item, false),
+      null,
+      activeRoleKey ? 'Для выбранной роли нет актёров в касте.' : ''
+    );
+  }}
+
+  if (roleCombobox && roleSearch && roleListbox) {{
+    roleSearch.addEventListener('focus', () => {{
+      showRoleList('');
+      openList(roleListbox, roleSearch);
+      roleSearch.select();
+    }});
+    roleSearch.addEventListener('click', () => {{
+      if (roleListbox.hidden) {{
+        showRoleList('');
+        openList(roleListbox, roleSearch);
+      }}
+    }});
+    roleSearch.addEventListener('input', () => {{
+      showRoleList(roleSearch.value);
+      openList(roleListbox, roleSearch);
+    }});
+    roleSearch.addEventListener('blur', () => {{
+      setTimeout(() => {{
+        if (!roleCombobox.contains(document.activeElement)) {{
+          closeList(roleListbox, roleSearch);
+          restoreRoleInput();
+        }}
+      }}, 120);
+    }});
+    roleSearch.addEventListener('keydown', (event) => {{
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {{
+        event.preventDefault();
+        if (roleListbox.hidden) {{
+          showRoleList('');
+          openList(roleListbox, roleSearch);
+        }}
+        moveActiveOption(roleListbox, event.key === 'ArrowDown' ? 1 : -1);
+      }} else if (event.key === 'Enter') {{
+        event.preventDefault();
+        if (!roleListbox.hidden) {{
+          const active = roleListbox.querySelector('.combobox-option.active') || roleListbox.querySelector('.combobox-option');
+          if (active) active.click();
+        }}
+      }} else if (event.key === 'Escape') {{
+        event.preventDefault();
+        closeList(roleListbox, roleSearch);
+        restoreRoleInput();
+      }}
+    }});
+    roleListbox.addEventListener('mousedown', (event) => event.preventDefault());
+    if (roleToggle) {{
+      roleToggle.addEventListener('mousedown', (event) => event.preventDefault());
+      roleToggle.addEventListener('click', () => {{
+        roleSearch.focus();
+        showRoleList('');
+        openList(roleListbox, roleSearch);
+      }});
+    }}
+  }}
+
+  if (actorCombobox && actorSearch && actorListbox) {{
+    actorSearch.addEventListener('focus', () => {{
+      showActorList('');
+      openList(actorListbox, actorSearch);
+      actorSearch.select();
+    }});
+    actorSearch.addEventListener('click', () => {{
+      if (actorListbox.hidden) {{
+        showActorList('');
+        openList(actorListbox, actorSearch);
+      }}
+    }});
+    actorSearch.addEventListener('input', () => {{
+      showActorList(actorSearch.value);
+      openList(actorListbox, actorSearch);
+    }});
+    actorSearch.addEventListener('blur', () => {{
+      setTimeout(() => {{
+        if (!actorCombobox.contains(document.activeElement)) {{
+          closeList(actorListbox, actorSearch);
+          restoreActorInput();
+        }}
+      }}, 120);
+    }});
+    actorSearch.addEventListener('keydown', (event) => {{
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {{
+        event.preventDefault();
+        if (actorListbox.hidden) {{
+          showActorList('');
+          openList(actorListbox, actorSearch);
+        }}
+        moveActiveOption(actorListbox, event.key === 'ArrowDown' ? 1 : -1);
+      }} else if (event.key === 'Enter') {{
+        event.preventDefault();
+        if (!actorListbox.hidden) {{
+          const active = actorListbox.querySelector('.combobox-option.active') || actorListbox.querySelector('.combobox-option');
+          if (active) active.click();
+        }}
+      }} else if (event.key === 'Escape') {{
+        event.preventDefault();
+        closeList(actorListbox, actorSearch);
+        restoreActorInput();
+      }}
+    }});
+    actorListbox.addEventListener('mousedown', (event) => event.preventDefault());
+    if (actorToggle) {{
+      actorToggle.addEventListener('mousedown', (event) => event.preventDefault());
+      actorToggle.addEventListener('click', () => {{
+        actorSearch.focus();
+        showActorList('');
+        openList(actorListbox, actorSearch);
+      }});
+    }}
+  }}
+
+  if (castCandidatesEl) {{
+    castCandidatesEl.addEventListener('change', (event) => {{
+      const input = event.target;
+      if (!(input instanceof HTMLInputElement) || input.name !== 'cast_credit_id') return;
+      if (!input.value) {{
+        candidateStatus.textContent = 'Кредит каста не используется.';
+        return;
+      }}
+      const actorId = input.dataset.actorId || '';
+      if (actorId) commitActorById(actorId, input.dataset.actorName || '');
+      if (candidateStatus) {{
+        candidateStatus.textContent = `Подтверждён актёр по кредиту: ${{input.dataset.actorName || ''}}${{input.dataset.provenance ? ' · ' + input.dataset.provenance : ''}}`;
+      }}
+    }});
+  }}
+}});
 </script>
 """
     return f"""
@@ -1019,6 +2128,8 @@ def _render_target(
     restore_proposal: bool = False,
     edited_segments: list[dict[str, Any]] | None = None,
     edited_trim_flags: tuple[bool, bool] | None = None,
+    edited_labels: dict[str, Any] | None = None,
+    edited_cast_candidates: list[dict[str, Any]] | None = None,
     view_target_kind: str | None = None,
 ) -> bytes:
     clip = detail["clip"]
@@ -1150,6 +2261,7 @@ def _render_target(
 """
 
     editor_html = ""
+    sidebar_html = ""
     if queue_context["eligible"] and proposal and proposal["status"] == "found":
         if edited_segments is not None:
             editable_segments = edited_segments
@@ -1179,6 +2291,20 @@ def _render_target(
             view_target_kind=view_target_kind,
             can_skip=review is None,
         )
+        label_values = _effective_label_values(detail, edited_labels)
+        candidates = (
+            list(edited_cast_candidates)
+            if edited_cast_candidates is not None
+            else list(
+                (detail.get("label_options") or {}).get("cast_candidates") or []
+            )
+        )
+        sidebar_html = _render_label_sidebar(
+            detail,
+            label_values,
+            candidates,
+            details_open=bool(error),
+        )
 
     unskip_html = ""
     if queue_context.get("skipped"):
@@ -1195,6 +2321,31 @@ def _render_target(
 
     if review:
         review_segment_details = review["segment_details"]
+        review_role = review.get("role")
+        review_actor = review.get("actor")
+        review_credit = review.get("cast_credit")
+        if review_role:
+            role_text = (
+                f"{review_role['display_name']} ({review_role['scope_label']}) · "
+                f"{review['role_id']}"
+            )
+        else:
+            role_text = review["role_id"] or "не указана"
+        if review_actor:
+            actor_text = f"{review_actor['display_name']} · {review['actor_id']}"
+        else:
+            actor_text = review["actor_id"] or "не подтверждён"
+        if review_credit:
+            credit_text = (
+                f"{review_credit.get('provenance') or '—'} · "
+                f"исходно: {review_credit.get('raw_item') or ''} · "
+                f"{review['cast_credit_id']}"
+            )
+        else:
+            credit_text = review["cast_credit_id"] or "не указан"
+        flags_html = " ".join(
+            _badge(flag, "info") for flag in review.get("quality_flags") or []
+        ) or '<span class="muted">нет</span>'
         review_action = ""
         if detail["proposal_changed"] and detail["queue"]["eligible"]:
             review_action = f"""
@@ -1209,10 +2360,16 @@ def _render_target(
   <p><strong>revision {_esc(review['review_revision'])}</strong> · {_esc(review['review_status'])} ·
   basis <span class="mono">{_esc(review['basis_proposal_id'])}</span></p>
   {_render_segment_table(review_segment_details)}
-  <p class="muted">role_id={_esc(review['role_id'] or '—')} · actor_id={_esc(review['actor_id'] or '—')} ·
-  scene_id={_esc(review['scene_id'] or '—')} ·
-  start_trimmed={str(bool(review.get('start_trimmed'))).lower()} ·
-  end_trimmed={str(bool(review.get('end_trimmed'))).lower()}</p>
+  <div class="meta-grid">
+    <div><dt>Роль</dt><dd>{_esc(role_text)}</dd></div>
+    <div><dt>Актёр</dt><dd>{_esc(actor_text)}</dd></div>
+    <div><dt>Кредит каста</dt><dd>{_esc(credit_text)}</dd></div>
+    <div><dt>Основание роли</dt><dd>{_esc(review.get('role_evidence') or '—')}</dd></div>
+    <div><dt>Сцена</dt><dd class="mono">{_esc(review.get('scene_id') or '—')}</dd></div>
+    <div><dt>Флаги обрезки</dt><dd>start_trimmed={str(bool(review.get('start_trimmed'))).lower()} · end_trimmed={str(bool(review.get('end_trimmed'))).lower()}</dd></div>
+  </div>
+  <p><strong>Флаги качества:</strong> {flags_html}</p>
+  <p><strong>Заметки:</strong> {_esc(review.get('notes') or '—')}</p>
   {review_action}
 </div>
 """
@@ -1261,6 +2418,29 @@ def _render_target(
 </details>
 """
 
+    text_section_html = f"""
+<h2>Текст абзаца</h2>
+{previous_html}
+<div class="paragraph">{_esc(target['text_before'])}<mark>{_esc(target['highlighted_text'])}</mark>{_esc(target['text_after'])}</div>
+<p class="muted">Абзац <span class="mono">{_esc(detail['paragraph']['paragraph_id'])}</span>,
+смещение <span class="mono">{target['offset_start']}–{target['offset_end']}</span>.
+Структурный абзац: <span class="mono">{_esc(detail['paragraph']['paragraph_id'])}</span>.</p>
+{next_html}
+"""
+    if sidebar_html:
+        workspace_html = f"""
+<div class="review-workspace" id="review-workspace">
+  <div class="review-main">
+    {text_section_html}
+    {proposal_body}
+    {editor_html}
+  </div>
+  {sidebar_html}
+</div>
+"""
+    else:
+        workspace_html = text_section_html + proposal_body
+
     body = f"""
 <p><a href="/queue">← К очереди</a></p>
 <h1><span class="mono">{_esc(clip['target_id'])}</span></h1>
@@ -1271,7 +2451,7 @@ def _render_target(
   <div class="meta-grid">
     <div><dt>clip_id</dt><dd class="mono">{_esc(clip['clip_id'])}</dd></div>
     <div><dt>target_kind</dt><dd>{_esc(clip['target_kind'])}</dd></div>
-    <div><dt>Том</dt><dd>{_esc(clip['volume_number'])} · {_esc(clip['volume_id'])} · {_esc(clip['volume_title'])}</dd></div>
+    <div><dt>Том</dt><dd>Том {_esc(clip['volume_number'])} · {_esc(clip['volume_title'])} <span class="muted mono">· ID: {_esc(clip['volume_id'])}</span></dd></div>
     <div><dt>Раздел</dt><dd>{_esc(section['section_ordinal'])} · {_esc(section['section_id'])} · {_esc(section['title'] or section['section_kind'] or '')}</dd></div>
     <div><dt>Запись</dt><dd>{_esc(clip['recording_id'])} · {_esc(clip['recording_title'])}</dd></div>
     <div><dt>Версия текста</dt><dd class="mono">{_esc(clip['text_revision'])} {'' if clip['text_is_current'] else '(архивная)'}</dd></div>
@@ -1280,15 +2460,7 @@ def _render_target(
     <div><dt>Последний запуск</dt><dd class="mono">{_esc(clip['last_alignment_run_id'])}</dd></div>
   </div>
 </div>
-<h2>Текст абзаца</h2>
-{previous_html}
-<div class="paragraph">{_esc(target['text_before'])}<mark>{_esc(target['highlighted_text'])}</mark>{_esc(target['text_after'])}</div>
-<p class="muted">Абзац <span class="mono">{_esc(detail['paragraph']['paragraph_id'])}</span>,
-смещение <span class="mono">{target['offset_start']}–{target['offset_end']}</span>.
-Структурный абзац: <span class="mono">{_esc(detail['paragraph']['paragraph_id'])}</span>.</p>
-{next_html}
-{proposal_body}
-{editor_html}
+{workspace_html}
 {unskip_html}
 {review_html}
 {basis_html}
@@ -1345,12 +2517,16 @@ class AnnotationApplication:
         return f"/targets/{quote(clip_id)}{suffix}"
 
     @staticmethod
-    def _parse_form(body: bytes) -> dict[str, str]:
+    def _parse_form_values(body: bytes) -> dict[str, list[str]]:
         try:
             decoded = body.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise AnnotationError("form body must be UTF-8") from exc
-        parsed = parse_qs(decoded, keep_blank_values=True)
+        return parse_qs(decoded, keep_blank_values=True)
+
+    @staticmethod
+    def _parse_form(body: bytes) -> dict[str, str]:
+        parsed = AnnotationApplication._parse_form_values(body)
         return {key: values[-1] if values else "" for key, values in parsed.items()}
 
     @staticmethod
@@ -1621,8 +2797,72 @@ class AnnotationApplication:
             return self._html(_render_import_form())
         if path == "/queue":
             return self._html(_render_queue(self.library, query))
+        if path == "/cast":
+            return self._html(
+                _render_cast(
+                    self.library,
+                    query,
+                    notice=query.get("notice"),
+                )
+            )
         if path == "/api/library/summary":
             return self._json(self.library.summary())
+        if path == "/api/cast/summary":
+            return self._json(self.library.cast_summary())
+        if path in ("/api/cast/candidates", "/api/cast/credits"):
+            role_id = query.get("role_id") or None
+            role_name = query.get("role_name") or None
+            role_key = query.get("role_key") or None
+            limit_raw = query.get("limit")
+            limit = int(limit_raw) if limit_raw not in (None, "") else 200
+            if role_id or role_name or role_key:
+                items = self.library.cast_candidates(
+                    role_id=role_id,
+                    role_name=role_name,
+                    role_key=role_key,
+                    limit=limit,
+                )
+                return self._json({"items": items, "total": len(items)})
+            if path == "/api/cast/candidates":
+                return self._json({"items": [], "total": 0})
+            items = self.library.search_cast_credits(
+                query=query.get("q", ""),
+                actor_id=query.get("actor_id") or None,
+                limit=limit,
+            )
+            return self._json({"items": items, "total": len(items)})
+        if path == "/api/actors":
+            limit_raw = query.get("limit")
+            limit = int(limit_raw) if limit_raw not in (None, "") else None
+            items = self.library.list_actors(
+                query=query.get("q", ""),
+                limit=limit,
+            )
+            return self._json({"items": items, "total": len(items)})
+        if path == "/api/role-pins":
+            pinned_roles = self.library.list_pinned_role_keys()
+            return self._json(
+                {"pinned_roles": pinned_roles, "total": len(pinned_roles)}
+            )
+        if path in ("/api/roles", "/api/roles/options"):
+            if path == "/api/roles/options":
+                items = self.library.role_picker_options(
+                    volume_id=query.get("volume_id") or None,
+                    section_id=query.get("section_id") or None,
+                    scene_id=query.get("scene_id") or None,
+                    query=query.get("q", ""),
+                )
+            else:
+                limit_raw = query.get("limit")
+                limit = int(limit_raw) if limit_raw not in (None, "") else None
+                items = self.library.list_roles(
+                    query=query.get("q", ""),
+                    volume_id=query.get("volume_id") or None,
+                    section_id=query.get("section_id") or None,
+                    scene_id=query.get("scene_id") or None,
+                    limit=limit,
+                )
+            return self._json({"items": items, "total": len(items)})
         if path in ("/api/library/queue", "/api/queue"):
             scope = query.get("scope", "active")
             limit_raw = query.get("limit")
@@ -1728,6 +2968,61 @@ class AnnotationApplication:
         if path == "/api/import":
             payload = self._parse_json(body)
             return self._json(self._import_from_payload(payload))
+        if path == "/cast/import":
+            form = self._parse_form(body)
+            csv_path = str(form.get("csv_path") or "").strip()
+            try:
+                if not csv_path:
+                    raise AnnotationError("csv_path is required")
+                result = self.library.import_cast_credits(csv_path)
+            except AnnotationError as exc:
+                return self._html(
+                    _render_cast(
+                        self.library,
+                        {},
+                        error=str(exc),
+                        csv_path=csv_path,
+                    ),
+                    status=400,
+                )
+            notice = (
+                f"Импортировано строк каста: {result['rows']} · новых актёров: "
+                f"{result['actors_created']} · новых кредитов: {result['credits_created']} · "
+                f"повторный снимок: {'да' if result['reimported'] else 'нет'}"
+            )
+            return self._redirect(f"/cast?{urlencode({'notice': notice})}")
+        if path == "/api/cast/import":
+            payload = self._parse_json(body)
+            csv_path = str(payload.get("csv_path") or payload.get("path") or "").strip()
+            if not csv_path:
+                raise AnnotationError("csv_path is required")
+            return self._json(self.library.import_cast_credits(csv_path))
+        if path in ("/api/role-pins", "/api/roles/pins"):
+            payload = self._parse_json(body)
+            role_key = str(
+                payload.get("role_key")
+                or payload.get("normalized_key")
+                or payload.get("role_name")
+                or ""
+            ).strip()
+            if not role_key:
+                raise AnnotationError("role_key is required")
+            pinned_roles = self.library.set_role_pin(
+                role_key,
+                payload.get("pinned", True),
+            )
+            return self._json({"pinned_roles": pinned_roles, "total": len(pinned_roles)})
+        if path == "/api/roles":
+            payload = self._parse_json(body)
+            return self._json(
+                self.library.create_role(
+                    payload.get("name") or payload.get("display_name"),
+                    scope_kind=payload.get("scope_kind"),
+                    volume_id=payload.get("volume_id"),
+                    section_id=payload.get("section_id"),
+                    scene_id=payload.get("scene_id"),
+                )
+            )
         if path.startswith("/api/targets/") and path.endswith("/playback-plan"):
             clip_id = path.removeprefix("/api/targets/").removesuffix("/playback-plan")
             payload = self._parse_json(body)
@@ -1790,20 +3085,97 @@ class AnnotationApplication:
             )
         if path.startswith("/targets/") and path.endswith("/review"):
             clip_id = path.removeprefix("/targets/").removesuffix("/review")
-            form = self._parse_form(body)
+            form_values = self._parse_form_values(body)
+            form = {
+                key: values[-1] if values else ""
+                for key, values in form_values.items()
+            }
             segments: list[dict[str, Any]] | None = None
             start_trimmed: bool | None = None
             end_trimmed: bool | None = None
             view_target_kind = _target_kind_filter(form.get("view_target_kind"))
             try:
+                detail = self.library.get_clip(clip_id)
                 segments = self._segments_from_form(form)
                 start_trimmed = _form_bool(form, "start_trimmed")
                 end_trimmed = _form_bool(form, "end_trimmed")
+                scene_id = form.get("scene_id") if "scene_id" in form else None
+                role_id: str | None = None
+                if "role_id" in form:
+                    raw_role_choice = str(form.get("role_id") or "").strip()
+                    if raw_role_choice.startswith("cast:"):
+                        role_key = raw_role_choice.removeprefix("cast:")
+                        matched_label = next(
+                            (
+                                item
+                                for item in self.library.list_cast_role_labels(
+                                    query=role_key
+                                )
+                                if item["normalized_key"] == role_key
+                            ),
+                            None,
+                        )
+                        display_name = (
+                            matched_label["name"] if matched_label else role_key
+                        )
+                        scope_kind = (
+                            "story"
+                            if detail["clip"]["volume_id"]
+                            and detail["section"]["section_id"]
+                            else "collection"
+                        )
+                        created_role = self.library.create_role(
+                            display_name,
+                            scope_kind=scope_kind,
+                            volume_id=detail["clip"]["volume_id"],
+                            section_id=detail["section"]["section_id"],
+                        )
+                        role_id = created_role["role_id"]
+                    elif raw_role_choice.startswith("role:"):
+                        role_id = raw_role_choice.removeprefix("role:")
+                    else:
+                        role_id = raw_role_choice
+                actor_id = form.get("actor_id") if "actor_id" in form else None
+                role_evidence = (
+                    form.get("role_evidence")
+                    if "role_evidence" in form
+                    else None
+                )
+                cast_credit_id = (
+                    form.get("cast_credit_id")
+                    if "cast_credit_id" in form
+                    else None
+                )
+                quality_flags: list[str] | None = None
+                if (
+                    "quality_flags_present" in form
+                    or "quality_flags" in form_values
+                    or "custom_quality_flags" in form
+                ):
+                    quality_flags = []
+                    for raw_flag in form_values.get("quality_flags", []):
+                        flag = raw_flag.strip()
+                        if flag and flag not in quality_flags:
+                            quality_flags.append(flag)
+                    for raw_flag in re.split(
+                        r"[,;\n]+", str(form.get("custom_quality_flags") or "")
+                    ):
+                        flag = raw_flag.strip()
+                        if flag and flag not in quality_flags:
+                            quality_flags.append(flag)
+                notes = form.get("notes") if "notes" in form else None
                 self.library.save_review(
                     clip_id,
                     segments=segments,
                     start_trimmed=start_trimmed,
                     end_trimmed=end_trimmed,
+                    role_id=role_id,
+                    actor_id=actor_id,
+                    role_evidence=role_evidence,
+                    cast_credit_id=cast_credit_id,
+                    scene_id=scene_id,
+                    quality_flags=quality_flags,
+                    notes=notes,
                 )
             except AnnotationError as exc:
                 if isinstance(exc, AnnotationNotFoundError):
@@ -1814,12 +3186,43 @@ class AnnotationApplication:
                     if start_trimmed is not None and end_trimmed is not None
                     else None
                 )
+                edited_labels = {
+                    "role_choice": form.get("role_id", ""),
+                    "actor_id": form.get("actor_id", ""),
+                    "role_evidence": form.get("role_evidence", ""),
+                    "cast_credit_id": form.get("cast_credit_id", ""),
+                    "scene_id": form.get("scene_id", ""),
+                    "quality_flags": [
+                        raw.strip()
+                        for raw in form_values.get("quality_flags", [])
+                        if raw.strip()
+                    ],
+                    "custom_quality_flags": form.get("custom_quality_flags", ""),
+                    "notes": form.get("notes", ""),
+                }
+                edited_cast_candidates: list[dict[str, Any]] = []
+                try:
+                    if edited_labels["role_choice"].startswith("cast:"):
+                        edited_cast_candidates = self.library.cast_candidates(
+                            role_key=edited_labels["role_choice"].removeprefix("cast:"),
+                            limit=None,
+                        )
+                    elif edited_labels["role_choice"]:
+                        role_id_value = edited_labels["role_choice"].removeprefix("role:")
+                        edited_cast_candidates = self.library.cast_candidates(
+                            role_id=role_id_value,
+                            limit=None,
+                        )
+                except AnnotationError:
+                    edited_cast_candidates = []
                 return self._html(
                     _render_target(
                         detail,
                         error=str(exc),
                         edited_segments=segments,
                         edited_trim_flags=edited_trim_flags,
+                        edited_labels=edited_labels,
+                        edited_cast_candidates=edited_cast_candidates,
                         view_target_kind=view_target_kind,
                     ),
                     status=400,

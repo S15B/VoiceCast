@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import re
@@ -316,4 +317,19 @@ def write_alignment_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> Path:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
             handle.write("\n")
+    return path
+
+
+def write_cast_credits_csv(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        ["source_sheet", "excel_row", "item_index", "credited_person", "raw_item", "clean_label", "matching_key"],
+        ["Лист1", "10", "1", "Анна Петрова", " староста деревни", "староста деревни", "староста деревни"],
+        ["Лист1", "20", "1", "Борис Иванов", " староста деревни", "староста деревни", "староста деревни"],
+        ["Лист1", "10", "2", "Анна Петрова", " матрос", "матрос", "матрос"],
+        ["Лист2", "4", "3", "Виктор Сидоров", " Староста деревни (в «Лесу»)", "Староста деревни (в «Лесу»)", "староста деревни (в «лесу»)"],
+    ]
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerows(rows)
     return path

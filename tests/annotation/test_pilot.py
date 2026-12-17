@@ -27,6 +27,7 @@ ASR_JSONL = (
     / "results"
     / "2-1-velikaya-okhota-chast1__240.000-390.000s__base.json"
 )
+CAST_CREDITS_CSV = ROOT / "data" / "cast" / "cast_credits.csv"
 
 
 @unittest.skipUnless(
@@ -42,9 +43,9 @@ class PilotLibraryIntegrationTests(unittest.TestCase):
             tmp_path = Path(tmp)
             library = AnnotationLibrary(tmp_path / "workspace", tmp_path / "manifests")
             result = library.import_alignment(
-                volume_id="vol-2",
-                volume_number=2,
-                volume_title="Том 2 — Великая охота",
+                volume_id="vol-1",
+                volume_number=1,
+                volume_title="Паргоронские байки. Том 1",
                 text_jsonl=TEXT_JSONL,
                 recording_id="rec-great-hunt-2-1",
                 recording_title="Великая охота — 2-1",
@@ -72,7 +73,7 @@ class PilotLibraryIntegrationTests(unittest.TestCase):
             self.assertEqual(summary["counts"]["cross_file"], 0)
 
             resolved = library.resolve_target(
-                volume_id="vol-2", target_id="sec-0004-p0037-s002"
+                volume_id="vol-1", target_id="sec-0004-p0037-s002"
             )
             self.assertEqual(resolved["count"], 1)
             detail = library.get_clip(resolved["clip_id"])
@@ -93,8 +94,8 @@ class PilotLibraryIntegrationTests(unittest.TestCase):
             )
 
             repeated = library.import_alignment(
-                volume_id="vol-2",
-                volume_number=2,
+                volume_id="vol-1",
+                volume_number=1,
                 text_jsonl=TEXT_JSONL,
                 recording_id="rec-great-hunt-2-1",
                 alignment_jsonl=ALIGNMENT_JSONL,
@@ -103,7 +104,7 @@ class PilotLibraryIntegrationTests(unittest.TestCase):
             self.assertEqual(repeated["proposals_created"], 0)
             self.assertEqual(
                 library.resolve_target(
-                    volume_id="vol-2", target_id="sec-0004-p0037-s002"
+                    volume_id="vol-1", target_id="sec-0004-p0037-s002"
                 )["clip_id"],
                 resolved["clip_id"],
             )
@@ -126,7 +127,7 @@ class PilotLibraryIntegrationTests(unittest.TestCase):
             library = AnnotationLibrary(tmp_path / "workspace", tmp_path / "manifests")
             result = library.import_alignment(
                 volume_id="vol-sidecar",
-                volume_number=2,
+                volume_number=1,
                 text_jsonl=TEXT_JSONL,
                 recording_id="rec-sidecar",
                 alignment_jsonl=output_path,
@@ -152,6 +153,88 @@ class PilotLibraryIntegrationTests(unittest.TestCase):
                 "5cc905976750dd08c3a0065b973b94a0940a8f2951ac2c3f2d30afacd1cbf42c",
             )
             self.assertEqual(metadata["output"]["sha256"], sha256_file(output_path))
+
+
+@unittest.skipUnless(
+    CAST_CREDITS_CSV.is_file(),
+    "local cast_credits.csv is not available",
+)
+class PilotCastIntegrationTests(unittest.TestCase):
+    def test_import_real_cast_snapshot_preserves_provenance_and_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            library = AnnotationLibrary(tmp_path / "workspace", tmp_path / "manifests")
+            first = library.import_cast_credits(CAST_CREDITS_CSV)
+            self.assertEqual(first["rows"], 804)
+            self.assertEqual(first["actors_created"], 185)
+            self.assertEqual(first["credits_created"], 804)
+            self.assertEqual(first["role_labels"], 743)
+            self.assertFalse(first["reimported"])
+
+            actors = library.list_actors(limit=None)
+            self.assertEqual(
+                [item["display_name"] for item in actors[:6]],
+                [
+                    "Камиль Хамитов",
+                    "Михаил Верпш",
+                    "Павел Ломакин",
+                    "Евгений Лукашевич",
+                    "Роман Панков",
+                    "Глеб Фирсов",
+                ],
+            )
+            self.assertTrue(all(item["source_priority"] for item in actors[:6]))
+            self.assertFalse(actors[6]["source_priority"])
+            self.assertEqual(actors[6]["display_name"], "Александр Варакин")
+
+            self.assertEqual(
+                library.list_pinned_role_keys(),
+                ["янгфанхофен", "бельзедор", "майно дегатти"],
+            )
+            role_options = library.role_picker_options()
+            self.assertEqual(
+                [item["name"] for item in role_options[:3]],
+                ["Янгфанхофен", "Бельзедор", "Майно Дегатти"],
+            )
+            self.assertTrue(all(item["pinned"] for item in role_options[:3]))
+
+            credits = library.search_cast_credits(
+                query="староста деревни", limit=None
+            )
+            credit = next(
+                item
+                for item in credits
+                if item["actor_name"] == "Сергей Шевкунов"
+                and item["clean_label"] == "староста деревни"
+            )
+            self.assertEqual(credit["source_sheet"], "Лист1")
+            self.assertEqual(credit["excel_row"], 109)
+            self.assertEqual(credit["item_index"], 2)
+            self.assertEqual(credit["raw_item"], " староста деревни")
+
+            candidates = library.cast_candidates(
+                role_key="староста деревни", limit=None
+            )
+            self.assertEqual([item["actor_name"] for item in candidates], ["Сергей Шевкунов"])
+            self.assertEqual(candidates[0]["cast_credit_id"], credit["cast_credit_id"])
+            many_candidates = library.cast_candidates(
+                role_key="наложница", limit=None
+            )
+            self.assertEqual(len(many_candidates), 9)
+            self.assertGreater(
+                len({item["actor_id"] for item in many_candidates}), 1
+            )
+
+            second = library.import_cast_credits(CAST_CREDITS_CSV)
+            self.assertTrue(second["reimported"])
+            self.assertEqual(second["actors_created"], 0)
+            self.assertEqual(second["credits_created"], 0)
+            self.assertEqual(
+                library.cast_candidates(
+                    role_key="староста деревни", limit=None
+                )[0]["cast_credit_id"],
+                credit["cast_credit_id"],
+            )
 
 
 if __name__ == "__main__":

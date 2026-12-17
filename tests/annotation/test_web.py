@@ -16,6 +16,7 @@ try:  # pragma: no cover - supports both discovery roots
     from .fixtures import (
         alignment_rows,
         write_alignment_jsonl,
+        write_cast_credits_csv,
         write_text_jsonl,
         write_tiny_mp3,
     )
@@ -23,6 +24,7 @@ except ImportError:  # pragma: no cover
     from fixtures import (
         alignment_rows,
         write_alignment_jsonl,
+        write_cast_credits_csv,
         write_text_jsonl,
         write_tiny_mp3,
     )
@@ -47,6 +49,7 @@ class AnnotationWebTests(unittest.TestCase):
         self.alignment_path = write_alignment_jsonl(
             self.tmp / "alignment.jsonl", alignment_rows(self.audio_a, self.audio_b)
         )
+        self.cast_csv = write_cast_credits_csv(self.tmp / "cast_credits.csv")
         self.library = AnnotationLibrary(self.tmp / "workspace", self.tmp / "manifests")
         self.app = AnnotationApplication(self.library)
 
@@ -212,6 +215,8 @@ class AnnotationWebTests(unittest.TestCase):
         self.assertIn("cross-file", detail_text)
         self.assertIn("part-a.mp3", detail_text)
         self.assertIn("part-b.mp3", detail_text)
+        self.assertIn("Том 1", detail_text)
+        self.assertNotIn("Доступность", detail_text)
 
         status, detail_json = self._json_request("GET", f"/api/targets/{clip_id}")
         self.assertEqual(status, 200)
@@ -788,7 +793,14 @@ class AnnotationWebTests(unittest.TestCase):
     def test_import_form_accepts_metadata_and_auto_loads_align_sidecar(self) -> None:
         status, _, form_html = self._request("GET", "/import")
         self.assertEqual(status, 200)
-        self.assertIn('name="alignment_metadata"', form_html.decode("utf-8"))
+        form_text = form_html.decode("utf-8")
+        self.assertIn('name="alignment_metadata"', form_text)
+        self.assertIn('name="volume_id" type="text" required value="vol-1"', form_text)
+        self.assertIn('name="volume_number" type="number" min="1" required value="1"', form_text)
+        self.assertIn(
+            'name="volume_title" type="text" value="Паргоронские байки. Том 1"',
+            form_text,
+        )
 
         auto_sidecar = self.alignment_path.with_name(
             self.alignment_path.name + ".metadata.json"
@@ -888,6 +900,418 @@ class AnnotationWebTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertIn("sha256 does not match", error["error"])  # type: ignore[index]
+
+    def test_cast_directory_and_review_labels_flow_survive_restart(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        status, cast_result = self._json_request(
+            "POST",
+            "/api/cast/import",
+            {"csv_path": str(self.cast_csv)},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(cast_result["rows"], 4)  # type: ignore[index]
+        self.assertEqual(cast_result["actors_created"], 3)  # type: ignore[index]
+
+        status, _, cast_html = self._request("GET", "/cast")
+        self.assertEqual(status, 200)
+        cast_text = cast_html.decode("utf-8")
+        self.assertIn("Справочник каста", cast_text)
+        self.assertIn("Анна Петрова", cast_text)
+        self.assertIn("Лист1", cast_text)
+        self.assertIn("староста деревни", cast_text)
+
+        status, _, filtered_html = self._request(
+            "GET", f"/cast?{urlencode({'q': 'матрос'})}"
+        )
+        self.assertEqual(status, 200)
+        filtered_text = filtered_html.decode("utf-8")
+        self.assertIn("матрос", filtered_text)
+        self.assertNotIn("Виктор Сидоров", filtered_text)
+
+        status, candidate_data = self._json_request(
+            "GET",
+            f"/api/cast/candidates?{urlencode({'role_key': 'староста деревни'})}",
+        )
+        self.assertEqual(status, 200)
+        candidates = candidate_data["items"]  # type: ignore[index]
+        self.assertEqual(candidate_data["total"], 2)  # type: ignore[index]
+        self.assertEqual(
+            [item["actor_name"] for item in candidates],
+            ["Анна Петрова", "Борис Иванов"],
+        )
+        self.assertEqual(
+            candidates[0]["provenance"], "Лист1 · строка 10 · п. 1"
+        )
+
+        status, role_options = self._json_request(
+            "GET",
+            "/api/roles/options?"
+            + urlencode({"volume_id": "vol-1", "section_id": "sec-0001"}),
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(
+            any(
+                item["value"] == "cast:староста деревни"
+                for item in role_options["items"]  # type: ignore[index]
+            )
+        )
+
+        queue_items = self.library.list_queue(scope="active", limit=None)["items"]
+        first_id, second_id = [item["clip_id"] for item in queue_items[:2]]
+        first_detail = self.library.get_clip(first_id)
+        fields: list[tuple[str, str]] = [
+            ("segment_count", str(len(first_detail["current_proposal"]["segments"])))
+        ]
+        for index, segment in enumerate(first_detail["current_proposal"]["segments"]):
+            fields.extend(
+                [
+                    (f"segment_{index}_source_audio_id", segment["source_audio_id"]),
+                    (f"segment_{index}_start_sec", str(segment["start_sec"])),
+                    (f"segment_{index}_end_sec", str(segment["end_sec"])),
+                ]
+            )
+        fields.extend(
+            [
+                ("start_trimmed", "0"),
+                ("end_trimmed", "0"),
+                ("role_id", "cast:староста деревни"),
+                ("actor_id", candidates[0]["actor_id"]),
+                ("cast_credit_id", candidates[0]["cast_credit_id"]),
+                ("role_evidence", "Ремарка и контекст сцены"),
+                ("scene_id", "scene-01"),
+                ("quality_flags", ""),
+                ("quality_flags", "music"),
+                ("quality_flags_present", "1"),
+                ("custom_quality_flags", "custom_flag"),
+                ("notes", "Проверено через веб-интерфейс"),
+                ("after", "stay"),
+            ]
+        )
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{first_id}/review",
+            body=urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertTrue(headers["Location"].startswith(f"/targets/{first_id}"))
+        saved_first = self.library.get_clip(first_id)["review"]
+        role_id = saved_first["role_id"]
+        self.assertTrue(role_id)
+        self.assertEqual(saved_first["role"]["scope_kind"], "story")
+        self.assertEqual(saved_first["actor"]["display_name"], "Анна Петрова")
+        self.assertEqual(saved_first["scene_id"], "scene-01")
+        self.assertEqual(saved_first["quality_flags"], ["music", "custom_flag"])
+        self.assertEqual(
+            saved_first["notes"], "Проверено через веб-интерфейс"
+        )
+
+        status, _, first_html = self._request("GET", f"/targets/{first_id}")
+        self.assertEqual(status, 200)
+        first_text = first_html.decode("utf-8")
+        self.assertIn('id="review-workspace"', first_text)
+        self.assertIn('id="labels-editor"', first_text)
+        self.assertIn('<aside class="review-sidebar"', first_text)
+        self.assertLess(
+            first_text.index('id="boundary-editor"'),
+            first_text.index('<aside class="review-sidebar"'),
+        )
+        self.assertIn('id="role-combobox"', first_text)
+        self.assertIn('id="actor-combobox"', first_text)
+        self.assertIn('role="combobox"', first_text)
+        self.assertIn('id="role-search"', first_text)
+        self.assertIn('id="actor-search"', first_text)
+        self.assertIn('form="boundary-form"', first_text)
+        self.assertNotIn('name="new_role_name"', first_text)
+        self.assertNotIn('name="new_role_scope_kind"', first_text)
+        self.assertNotIn("Новая роль", first_text)
+        self.assertNotIn("Создать роль", first_text)
+        self.assertIn("Анна Петрова", first_text)
+        self.assertIn("Борис Иванов", first_text)
+        self.assertIn("Лист1 · строка 10 · п. 1", first_text)
+        self.assertIn("Лист1 · строка 20 · п. 1", first_text)
+        self.assertIn("scene-01", first_text)
+        self.assertIn("custom_flag", first_text)
+
+        status, _, second_html = self._request("GET", f"/targets/{second_id}")
+        self.assertEqual(status, 200)
+        second_text = second_html.decode("utf-8")
+        self.assertIn(f"role:{role_id}", second_text)
+        self.assertIn('id="role-listbox"', second_text)
+        self.assertIn('<option value="scene-01"></option>', second_text)
+
+        second_detail = self.library.get_clip(second_id)
+        second_fields: list[tuple[str, str]] = [
+            ("segment_count", str(len(second_detail["current_proposal"]["segments"])))
+        ]
+        for index, segment in enumerate(second_detail["current_proposal"]["segments"]):
+            second_fields.extend(
+                [
+                    (f"segment_{index}_source_audio_id", segment["source_audio_id"]),
+                    (f"segment_{index}_start_sec", str(segment["start_sec"])),
+                    (f"segment_{index}_end_sec", str(segment["end_sec"])),
+                ]
+            )
+        second_fields.extend(
+            [
+                ("start_trimmed", "0"),
+                ("end_trimmed", "0"),
+                ("role_id", f"role:{role_id}"),
+                ("actor_id", ""),
+                ("cast_credit_id", ""),
+                ("scene_id", "scene-01"),
+                ("quality_flags", ""),
+                ("quality_flags_present", "1"),
+                ("after", "stay"),
+            ]
+        )
+        status, _, _ = self._request(
+            "POST",
+            f"/targets/{second_id}/review",
+            body=urlencode(second_fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+
+        reopened_library = AnnotationLibrary(
+            self.tmp / "workspace", self.tmp / "manifests"
+        )
+        reopened_app = AnnotationApplication(reopened_library)
+        reopened_first = reopened_library.get_clip(first_id)["review"]
+        reopened_second = reopened_library.get_clip(second_id)["review"]
+        self.assertEqual(reopened_first["role_id"], role_id)
+        self.assertEqual(reopened_first["actor"]["display_name"], "Анна Петрова")
+        self.assertEqual(
+            reopened_first["cast_credit"]["source_sheet"], "Лист1"
+        )
+        self.assertEqual(reopened_second["role_id"], role_id)
+        self.assertEqual(reopened_second["actor_id"], "")
+        self.assertEqual(reopened_second["scene_id"], "scene-01")
+
+        response = reopened_app.handle_request("GET", f"/targets/{first_id}")
+        self.assertEqual(response.status, 200)
+        reopened_text = response.body.decode("utf-8")
+        self.assertIn("Сохранённая проверка", reopened_text)
+        self.assertIn("Анна Петрова", reopened_text)
+        self.assertIn("scene-01", reopened_text)
+
+        status, repeated_import = self._json_request(
+            "POST",
+            "/api/cast/import",
+            {"csv_path": str(self.cast_csv)},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(repeated_import["reimported"])  # type: ignore[index]
+        self.assertEqual(repeated_import["credits_created"], 0)  # type: ignore[index]
+        self.assertEqual(
+            reopened_library.get_clip(first_id)["review"]["actor_id"],
+            candidates[0]["actor_id"],
+        )
+
+    def test_role_api_creates_distinct_scopes_and_returns_directory(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        status, story_role = self._json_request(
+            "POST",
+            "/api/roles",
+            {
+                "name": "староста",
+                "scope_kind": "story",
+                "volume_id": "vol-1",
+                "section_id": "sec-0001",
+            },
+        )
+        self.assertEqual(status, 200)
+        status, scene_role = self._json_request(
+            "POST",
+            "/api/roles",
+            {
+                "name": "староста",
+                "scope_kind": "scene",
+                "volume_id": "vol-1",
+                "section_id": "sec-0001",
+                "scene_id": "scene-01",
+            },
+        )
+        self.assertEqual(status, 200)
+        status, collection_role = self._json_request(
+            "POST",
+            "/api/roles",
+            {"name": "староста", "scope_kind": "collection"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len({story_role["role_id"], scene_role["role_id"], collection_role["role_id"]}), 3)  # type: ignore[index]
+
+        status, roles = self._json_request("GET", "/api/roles?q=староста")
+        self.assertEqual(status, 200)
+        self.assertEqual(roles["total"], 3)  # type: ignore[index]
+        scopes = {item["role_id"]: item["scope_kind"] for item in roles["items"]}  # type: ignore[index]
+        self.assertEqual(scopes[story_role["role_id"]], "story")  # type: ignore[index]
+        self.assertEqual(scopes[scene_role["role_id"]], "scene")  # type: ignore[index]
+        self.assertEqual(scopes[collection_role["role_id"]], "collection")  # type: ignore[index]
+
+    def test_cast_role_suggestion_creates_scoped_role_on_save(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        status, _ = self._json_request(
+            "POST",
+            "/api/cast/import",
+            {"csv_path": str(self.cast_csv)},
+        )
+        self.assertEqual(status, 200)
+        clip_id = self._resolve("sec-0001-p0002-s001")
+        detail = self.library.get_clip(clip_id)
+        fields: list[tuple[str, str]] = [
+            ("segment_count", str(len(detail["current_proposal"]["segments"])))
+        ]
+        for index, segment in enumerate(detail["current_proposal"]["segments"]):
+            fields.extend(
+                [
+                    (f"segment_{index}_source_audio_id", segment["source_audio_id"]),
+                    (f"segment_{index}_start_sec", str(segment["start_sec"])),
+                    (f"segment_{index}_end_sec", str(segment["end_sec"])),
+                ]
+            )
+        fields.extend(
+            [
+                ("start_trimmed", "0"),
+                ("end_trimmed", "0"),
+                ("role_id", "cast:матрос"),
+                ("actor_id", ""),
+                ("cast_credit_id", ""),
+                ("after", "stay"),
+            ]
+        )
+        status, _, _ = self._request(
+            "POST",
+            f"/targets/{clip_id}/review",
+            body=urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        review = self.library.get_clip(clip_id)["review"]
+        self.assertEqual(review["role"]["display_name"], "матрос")
+        self.assertEqual(review["role"]["scope_kind"], "story")
+        self.assertEqual(review["role"]["volume_id"], "vol-1")
+        self.assertEqual(review["role"]["section_id"], "sec-0001")
+        self.assertEqual(review["actor_id"], "")
+
+    def test_sidebar_comboboxes_are_separate_and_have_no_manual_role_creation(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        clip_id = self._resolve("sec-0001-p0001")
+        status, _, response = self._request("GET", f"/targets/{clip_id}")
+        self.assertEqual(status, 200)
+        text = response.decode("utf-8")
+        self.assertIn('<div class="review-workspace" id="review-workspace">', text)
+        self.assertIn('<div class="review-main">', text)
+        self.assertIn('<aside class="review-sidebar"', text)
+        self.assertLess(
+            text.index('id="boundary-editor"'),
+            text.index('<aside class="review-sidebar"'),
+        )
+        self.assertIn('id="role-combobox"', text)
+        self.assertIn('id="actor-combobox"', text)
+        self.assertIn('role="combobox"', text)
+        self.assertNotIn('id="role-select"', text)
+        self.assertNotIn('id="actor-select"', text)
+        self.assertNotIn('class="picker-search"', text)
+        self.assertIn('aria-controls="role-listbox"', text)
+        self.assertIn('aria-controls="actor-listbox"', text)
+        self.assertIn('id="role-value" name="role_id" form="boundary-form"', text)
+        self.assertIn('id="actor-value" name="actor_id" form="boundary-form"', text)
+        self.assertIn('name="cast_credit_id" value="" form="boundary-form"', text)
+        self.assertIn("Ничего не найдено", text)
+        self.assertIn('id="label-details"', text)
+        self.assertNotIn('id="label-details" open', text)
+        self.assertNotIn('name="new_role_name"', text)
+        self.assertNotIn('name="new_role_scope_kind"', text)
+        self.assertNotIn("Новая роль", text)
+        self.assertNotIn("Создать роль", text)
+
+        status, _ = self._json_request(
+            "POST",
+            "/api/cast/import",
+            {"csv_path": str(self.cast_csv)},
+        )
+        self.assertEqual(status, 200)
+        status, pinned = self._json_request(
+            "POST",
+            "/api/role-pins",
+            {"role_key": "матрос", "pinned": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("матрос", pinned["pinned_roles"])  # type: ignore[index]
+        status, pins = self._json_request("GET", "/api/role-pins")
+        self.assertEqual(status, 200)
+        self.assertIn("матрос", pins["pinned_roles"])  # type: ignore[index]
+        status, role_options = self._json_request(
+            "GET",
+            "/api/roles/options?"
+            + urlencode({"volume_id": "vol-1", "section_id": "sec-0001"}),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(role_options["items"][0]["value"], "cast:матрос")  # type: ignore[index]
+        self.assertTrue(role_options["items"][0]["pinned"])  # type: ignore[index]
+
+        status, _, updated = self._request("GET", f"/targets/{clip_id}")
+        self.assertEqual(status, 200)
+        updated_text = updated.decode("utf-8")
+        self.assertIn("initialPinnedRoleKeys", updated_text)
+        self.assertIn("combobox-pin", updated_text)
+        self.assertIn("actorRoleKeys", updated_text)
+        self.assertIn("roleActorIds", updated_text)
+        self.assertIn("visibleRoleItems", updated_text)
+        self.assertIn("visibleActorItems", updated_text)
+
+    def test_availability_column_hidden_for_available_sources(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        available_clip = self._resolve("sec-0001-p0002-s001")
+        status, _, available_html = self._request(
+            "GET", f"/targets/{available_clip}"
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("Доступность", available_html.decode("utf-8"))
+
+        missing_alignment = write_alignment_jsonl(
+            self.tmp / "alignment-missing.jsonl",
+            alignment_rows(
+                self.tmp / "missing-a.mp3",
+                self.tmp / "missing-b.mp3",
+            ),
+        )
+        status, _ = self._json_request(
+            "POST",
+            "/api/import",
+            {
+                "volume_id": "vol-missing",
+                "volume_number": 2,
+                "volume_title": "Том 2",
+                "recording_id": "rec-missing",
+                "recording_title": "Запись без аудио",
+                "fb2_jsonl": str(self.text_path),
+                "alignment_jsonl": str(missing_alignment),
+            },
+        )
+        self.assertEqual(status, 200)
+        status, resolved = self._json_request(
+            "GET",
+            "/api/resolve?"
+            + urlencode(
+                {"volume_id": "vol-missing", "target_id": "sec-0001-p0002-s001"}
+            ),
+        )
+        self.assertEqual(status, 200)
+        missing_clip = resolved["clip_id"]  # type: ignore[index]
+        status, _, missing_html = self._request(
+            "GET", f"/targets/{missing_clip}"
+        )
+        self.assertEqual(status, 200)
+        missing_text = missing_html.decode("utf-8")
+        self.assertIn("<th>Доступность</th>", missing_text)
+        self.assertIn("missing", missing_text)
 
 
 if __name__ == "__main__":

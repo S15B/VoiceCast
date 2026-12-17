@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import re
 import sqlite3
 import threading
 from collections import Counter
@@ -18,10 +20,14 @@ from .models import (
     ANNOTATION_SCHEMA_ID,
     DEFAULT_MANIFESTS_DIR,
     DEFAULT_WORKSPACE,
+    QUALITY_FLAG_CATALOG,
+    ROLE_SCOPE_KINDS,
     AnnotationError,
     AnnotationImportError,
     AnnotationNotFoundError,
     canonical_json,
+    normalize_label,
+    normalize_quality_flags,
     normalize_required_text,
     proposal_hash as compute_proposal_hash,
     proposal_payload,
@@ -29,10 +35,14 @@ from .models import (
     review_manifest_record,
     save_review_manifest_records,
     sha256_text,
+    stable_actor_id,
     stable_alignment_run_id,
     stable_audio_source_id,
+    stable_cast_credit_id,
+    stable_cast_snapshot_id,
     stable_clip_id,
     stable_proposal_id,
+    stable_role_id,
     utc_now,
     validate_identifier,
 )
@@ -47,6 +57,11 @@ except ImportError:  # pragma: no cover
 
 _PUBLICATION_LOCKS: dict[str, threading.RLock] = {}
 _PUBLICATION_LOCKS_GUARD = threading.Lock()
+DEFAULT_PINNED_ROLE_KEYS = (
+    "янгфанхофен",
+    "бельзедор",
+    "майно дегатти",
+)
 
 
 def _thread_lock_for(key: str) -> threading.RLock:
@@ -577,6 +592,7 @@ class AnnotationLibrary:
         self._publication_lock_path = self.workspace / ".publication.lock"
         self._publication_thread_lock = _thread_lock_for(str(self._publication_lock_path))
         initialize(self.db_path)
+        self._ensure_default_role_pins()
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -605,6 +621,28 @@ class AnnotationLibrary:
                     except OSError:
                         pass
                 lock_file.close()
+
+    def _ensure_default_role_pins(self) -> None:
+        with self._connection() as connection:
+            initialized = connection.execute(
+                "SELECT 1 FROM metadata WHERE key = 'role_pins_initialized'"
+            ).fetchone()
+            if initialized is not None:
+                return
+            now = utc_now()
+            for order, role_key in enumerate(DEFAULT_PINNED_ROLE_KEYS, start=1):
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO pinned_roles(
+                        normalized_key, sort_order, pinned_at
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (normalize_label(role_key), order, now),
+                )
+            connection.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) "
+                "VALUES ('role_pins_initialized', '1')"
+            )
 
     @staticmethod
     def _replace_segment_source_id(
@@ -1067,6 +1105,1050 @@ class AnnotationLibrary:
                 }
             )
         return result
+
+    @staticmethod
+    def _optional_cast_int(
+        value: Any,
+        field_name: str,
+        row_number: int,
+    ) -> int | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        try:
+            return int(cleaned)
+        except ValueError as exc:
+            raise AnnotationImportError(
+                f"cast CSV row {row_number}: {field_name} must be an integer"
+            ) from exc
+
+    @staticmethod
+    def _role_scope_label(row: dict[str, Any]) -> str:
+        scope_kind = str(row.get("scope_kind") or "")
+        if scope_kind == "collection":
+            return "весь сборник"
+        parts: list[str] = []
+        display_number = row.get("display_number")
+        if display_number is not None:
+            parts.append(f"том {display_number}")
+        elif row.get("volume_id"):
+            parts.append(str(row["volume_id"]))
+        if row.get("section_id"):
+            section_label = str(row["section_id"])
+            if row.get("section_title"):
+                section_label += f" ({row['section_title']})"
+            parts.append(section_label)
+        if row.get("scene_id"):
+            parts.append(f"сцена {row['scene_id']}")
+        return " · ".join(parts) or "—"
+
+    @staticmethod
+    def _role_select_sql() -> str:
+        return """
+            SELECT
+                r.role_id,
+                r.display_name,
+                r.normalized_name,
+                r.scope_kind,
+                r.volume_id,
+                r.section_id,
+                r.scene_id,
+                r.origin,
+                r.created_at,
+                r.updated_at,
+                v.display_number,
+                v.title AS volume_title,
+                s.title AS section_title
+            FROM roles r
+            LEFT JOIN volumes v ON v.volume_id = r.volume_id
+            LEFT JOIN sections s
+              ON s.volume_id = r.volume_id
+             AND s.section_id = r.section_id
+             AND s.text_revision = (
+                 SELECT tr.text_revision
+                 FROM text_revisions tr
+                 WHERE tr.volume_id = r.volume_id AND tr.is_current = 1
+                 ORDER BY tr.imported_at DESC
+                 LIMIT 1
+             )
+        """
+
+    def _role_view(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        item["name"] = item["display_name"]
+        item["scope_label"] = self._role_scope_label(item)
+        return item
+
+    @staticmethod
+    def _cast_credit_view(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        item["actor_name"] = item.get("actor_display_name") or item.get("credited_person", "")
+        provenance_parts: list[str] = []
+        if item.get("source_sheet"):
+            provenance_parts.append(str(item["source_sheet"]))
+        if item.get("excel_row") is not None:
+            provenance_parts.append(f"строка {item['excel_row']}")
+        if item.get("item_index") is not None:
+            provenance_parts.append(f"п. {item['item_index']}")
+        item["provenance"] = " · ".join(provenance_parts) or "—"
+        item["is_active"] = bool(item.get("is_active", 0))
+        return item
+
+    def import_cast_credits(self, csv_path: str | Path) -> dict[str, Any]:
+        path = Path(csv_path).expanduser().resolve()
+        if not path.is_file():
+            raise AnnotationImportError(f"cast CSV not found: {path}")
+        try:
+            snapshot_sha256 = sha256_file(path)
+            size_bytes = path.stat().st_size
+        except OSError as exc:
+            raise AnnotationImportError(f"cannot read cast CSV {path}: {exc}") from exc
+
+        prepared: list[dict[str, Any]] = []
+        actors: dict[str, str] = {}
+        columns: list[str] = []
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                if reader.fieldnames is None:
+                    raise AnnotationImportError("cast CSV has no header row")
+                columns = [str(name).strip() for name in reader.fieldnames]
+                if "credited_person" not in columns:
+                    raise AnnotationImportError(
+                        "cast CSV is missing required column: credited_person"
+                    )
+                if "clean_label" not in columns and "raw_item" not in columns:
+                    raise AnnotationImportError(
+                        "cast CSV is missing required column: clean_label"
+                    )
+                seen_credit_ids: set[str] = set()
+                for row_number, raw_row in enumerate(reader, start=2):
+                    if raw_row is None:
+                        continue
+                    values = {
+                        str(key).strip(): value
+                        for key, value in raw_row.items()
+                        if key is not None
+                    }
+                    if not any(
+                        isinstance(value, str) and value.strip()
+                        for value in values.values()
+                    ):
+                        continue
+                    credited_person = str(values.get("credited_person") or "")
+                    normalized_actor = normalize_label(credited_person)
+                    if not normalized_actor:
+                        raise AnnotationImportError(
+                            f"cast CSV row {row_number}: credited_person is required"
+                        )
+                    raw_item = str(values.get("raw_item") or "")
+                    clean_label = str(
+                        values.get("clean_label")
+                        if values.get("clean_label") is not None
+                        else raw_item
+                    ).strip()
+                    if not clean_label:
+                        raise AnnotationImportError(
+                            f"cast CSV row {row_number}: clean_label is required"
+                        )
+                    matching_key = str(values.get("matching_key") or "").strip()
+                    if not matching_key:
+                        matching_key = normalize_label(clean_label)
+                    normalized_key = normalize_label(matching_key)
+                    if not normalized_key:
+                        raise AnnotationImportError(
+                            f"cast CSV row {row_number}: role label cannot be normalized"
+                        )
+                    source_sheet = str(values.get("source_sheet") or "")
+                    excel_row = self._optional_cast_int(
+                        values.get("excel_row"), "excel_row", row_number
+                    )
+                    item_index = self._optional_cast_int(
+                        values.get("item_index"), "item_index", row_number
+                    )
+                    actor_id = stable_actor_id(credited_person)
+                    actors.setdefault(actor_id, credited_person)
+                    cast_credit_id = stable_cast_credit_id(
+                        source_sheet=source_sheet,
+                        excel_row=excel_row,
+                        item_index=item_index,
+                        credited_person=credited_person,
+                        raw_item=raw_item,
+                    )
+                    if cast_credit_id in seen_credit_ids:
+                        continue
+                    seen_credit_ids.add(cast_credit_id)
+                    prepared.append(
+                        {
+                            "cast_credit_id": cast_credit_id,
+                            "actor_id": actor_id,
+                            "source_sheet": source_sheet,
+                            "excel_row": excel_row,
+                            "item_index": item_index,
+                            "credited_person": credited_person,
+                            "raw_item": raw_item,
+                            "clean_label": clean_label,
+                            "matching_key": matching_key,
+                            "normalized_key": normalized_key,
+                        }
+                    )
+        except AnnotationImportError:
+            raise
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            raise AnnotationImportError(f"cannot parse cast CSV {path}: {exc}") from exc
+
+        snapshot_id = stable_cast_snapshot_id(snapshot_sha256)
+        now = utc_now()
+        actors_created = 0
+        actors_existing = 0
+        credits_created = 0
+        credits_existing = 0
+        reimported = False
+        import_count = 1
+        connection = connect(self.db_path)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_snapshot = connection.execute(
+                "SELECT import_count FROM cast_snapshots WHERE cast_snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if existing_snapshot is None:
+                connection.execute(
+                    """
+                    INSERT INTO cast_snapshots(
+                        cast_snapshot_id, source_path, source_sha256, size_bytes,
+                        row_count, columns_json, first_imported_at,
+                        last_imported_at, import_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        snapshot_id,
+                        str(path),
+                        snapshot_sha256,
+                        size_bytes,
+                        len(prepared),
+                        canonical_json(columns),
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                reimported = True
+                import_count = int(existing_snapshot["import_count"]) + 1
+                connection.execute(
+                    """
+                    UPDATE cast_snapshots SET
+                        source_path = ?, size_bytes = ?, row_count = ?,
+                        columns_json = ?, last_imported_at = ?, import_count = ?
+                    WHERE cast_snapshot_id = ?
+                    """,
+                    (
+                        str(path),
+                        size_bytes,
+                        len(prepared),
+                        canonical_json(columns),
+                        now,
+                        import_count,
+                        snapshot_id,
+                    ),
+                )
+
+            for actor_id, display_name in actors.items():
+                cursor = connection.execute(
+                    """
+                    INSERT OR IGNORE INTO actors(
+                        actor_id, display_name, normalized_name, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        actor_id,
+                        display_name,
+                        normalize_label(display_name),
+                        now,
+                        now,
+                    ),
+                )
+                if cursor.rowcount:
+                    actors_created += 1
+                else:
+                    actors_existing += 1
+
+            existing_credit_ids = {
+                row["cast_credit_id"]
+                for row in connection.execute(
+                    "SELECT cast_credit_id FROM cast_credits"
+                ).fetchall()
+            }
+            connection.execute("UPDATE cast_credits SET is_active = 0")
+            for credit in prepared:
+                if credit["cast_credit_id"] in existing_credit_ids:
+                    credits_existing += 1
+                else:
+                    credits_created += 1
+                connection.execute(
+                    """
+                    INSERT INTO cast_credits(
+                        cast_credit_id, cast_snapshot_id, actor_id, source_sheet,
+                        excel_row, item_index, credited_person, raw_item,
+                        clean_label, matching_key, normalized_key, is_active,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ON CONFLICT(cast_credit_id) DO UPDATE SET
+                        cast_snapshot_id = excluded.cast_snapshot_id,
+                        actor_id = excluded.actor_id,
+                        source_sheet = excluded.source_sheet,
+                        excel_row = excluded.excel_row,
+                        item_index = excluded.item_index,
+                        credited_person = excluded.credited_person,
+                        raw_item = excluded.raw_item,
+                        clean_label = excluded.clean_label,
+                        matching_key = excluded.matching_key,
+                        normalized_key = excluded.normalized_key,
+                        is_active = 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        credit["cast_credit_id"],
+                        snapshot_id,
+                        credit["actor_id"],
+                        credit["source_sheet"],
+                        credit["excel_row"],
+                        credit["item_index"],
+                        credit["credited_person"],
+                        credit["raw_item"],
+                        credit["clean_label"],
+                        credit["matching_key"],
+                        credit["normalized_key"],
+                        now,
+                        now,
+                    ),
+                )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+        return {
+            "snapshot_id": snapshot_id,
+            "source_path": str(path),
+            "source_sha256": snapshot_sha256,
+            "size_bytes": size_bytes,
+            "rows": len(prepared),
+            "actors_created": actors_created,
+            "actors_existing": actors_existing,
+            "credits_created": credits_created,
+            "credits_existing": credits_existing,
+            "role_labels": len({item["normalized_key"] for item in prepared}),
+            "reimported": reimported,
+            "import_count": import_count,
+        }
+
+    def cast_summary(self) -> dict[str, Any]:
+        with self._connection() as connection:
+            snapshots = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM cast_snapshots ORDER BY last_imported_at DESC, cast_snapshot_id"
+                ).fetchall()
+            ]
+            actor_count = int(
+                connection.execute("SELECT COUNT(*) FROM actors").fetchone()[0]
+            )
+            credits_total = int(
+                connection.execute("SELECT COUNT(*) FROM cast_credits").fetchone()[0]
+            )
+            credits_active = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM cast_credits WHERE is_active = 1"
+                ).fetchone()[0]
+            )
+            role_labels = int(
+                connection.execute(
+                    "SELECT COUNT(DISTINCT normalized_key) FROM cast_credits WHERE is_active = 1"
+                ).fetchone()[0]
+            )
+            roles_total = int(
+                connection.execute("SELECT COUNT(*) FROM roles").fetchone()[0]
+            )
+            pinned_roles = [
+                row["normalized_key"]
+                for row in connection.execute(
+                    "SELECT normalized_key FROM pinned_roles ORDER BY sort_order, normalized_key"
+                ).fetchall()
+            ]
+        for snapshot in snapshots:
+            snapshot["columns"] = json.loads(snapshot.pop("columns_json"))
+        return {
+            "snapshots": snapshots,
+            "actors": actor_count,
+            "credits_total": credits_total,
+            "credits_active": credits_active,
+            "role_labels": role_labels,
+            "roles": roles_total,
+            "pinned_roles": pinned_roles,
+        }
+
+    def list_pinned_role_keys(self) -> list[str]:
+        with self._connection() as connection:
+            return [
+                row["normalized_key"]
+                for row in connection.execute(
+                    "SELECT normalized_key FROM pinned_roles ORDER BY sort_order, normalized_key"
+                ).fetchall()
+            ]
+
+    def set_role_pin(self, role_key: str, pinned: bool) -> list[str]:
+        normalized_key = normalize_label(role_key)
+        if not normalized_key:
+            raise AnnotationError("role_key is required")
+        pinned_flag = _bool_flag(pinned, True, "pinned")
+        with self._connection() as connection:
+            if pinned_flag:
+                exists = connection.execute(
+                    "SELECT 1 FROM pinned_roles WHERE normalized_key = ?",
+                    (normalized_key,),
+                ).fetchone()
+                if exists is None:
+                    next_order = int(
+                        connection.execute(
+                            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM pinned_roles"
+                        ).fetchone()[0]
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO pinned_roles(normalized_key, sort_order, pinned_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (normalized_key, next_order, utc_now()),
+                    )
+            else:
+                connection.execute(
+                    "DELETE FROM pinned_roles WHERE normalized_key = ?",
+                    (normalized_key,),
+                )
+            return [
+                row["normalized_key"]
+                for row in connection.execute(
+                    "SELECT normalized_key FROM pinned_roles ORDER BY sort_order, normalized_key"
+                ).fetchall()
+            ]
+
+    @staticmethod
+    def _actor_surname_key(display_name: str) -> str:
+        base = re.sub(r"\s*\([^)]*\)\s*$", "", display_name).strip()
+        base = base.replace("«", " ").replace("»", " ").replace('"', " ")
+        parts = [part for part in re.split(r"\s+", base) if part.strip(" ,")]
+        return parts[-1].casefold().replace("ё", "е") if parts else ""
+
+    def _source_priority_actor_ids(
+        self,
+        connection: sqlite3.Connection,
+    ) -> list[str]:
+        rows = connection.execute(
+            """
+            SELECT cc.actor_id, a.display_name,
+                   MIN(cc.excel_row) AS first_row,
+                   MIN(cc.item_index) AS first_item,
+                   MIN(cc.cast_credit_id) AS first_credit
+            FROM cast_credits cc
+            JOIN actors a ON a.actor_id = cc.actor_id
+            WHERE cc.is_active = 1
+            GROUP BY cc.actor_id, a.display_name
+            ORDER BY CASE WHEN MIN(cc.excel_row) IS NULL THEN 1 ELSE 0 END,
+                     MIN(cc.excel_row), MIN(cc.item_index), MIN(cc.cast_credit_id)
+            """
+        ).fetchall()
+        if len(rows) < 20:
+            return []
+        keys = [
+            self._actor_surname_key(str(row["display_name"])) for row in rows
+        ]
+        best_length = 0
+        best_start = 0
+        run_start = 0
+        for index in range(1, len(keys)):
+            if keys[index] < keys[index - 1]:
+                run_length = index - run_start
+                if run_length > best_length:
+                    best_length = run_length
+                    best_start = run_start
+                run_start = index
+        final_length = len(keys) - run_start
+        if final_length > best_length:
+            best_length = final_length
+            best_start = run_start
+        if best_length < 10 or best_start == 0:
+            return []
+        return [str(row["actor_id"]) for row in rows[:best_start]]
+
+    def list_actors(
+        self,
+        query: str = "",
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = [
+                dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT a.actor_id, a.display_name, a.normalized_name,
+                           a.created_at, a.updated_at,
+                           COUNT(cc.cast_credit_id) AS credit_count
+                    FROM actors a
+                    LEFT JOIN cast_credits cc
+                      ON cc.actor_id = a.actor_id AND cc.is_active = 1
+                    GROUP BY a.actor_id
+                    """
+                ).fetchall()
+            ]
+            priority_ids = self._source_priority_actor_ids(connection)
+        priority_order = {
+            actor_id: index for index, actor_id in enumerate(priority_ids)
+        }
+        for row in rows:
+            priority_index = priority_order.get(row["actor_id"])
+            row["source_priority"] = priority_index is not None
+            row["source_priority_order"] = priority_index
+        query_key = normalize_label(query)
+        if query_key:
+            rows = [
+                row
+                for row in rows
+                if query_key in row["normalized_name"]
+            ]
+
+        def sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
+            normalized = row["normalized_name"]
+            priority_rank = 0 if row["source_priority"] else 1
+            priority_index = (
+                row["source_priority_order"]
+                if row["source_priority_order"] is not None
+                else 10**9
+            )
+            if query_key:
+                if normalized == query_key:
+                    match_rank = 0
+                elif normalized.startswith(query_key):
+                    match_rank = 1
+                else:
+                    match_rank = 2
+                return (
+                    match_rank,
+                    priority_rank,
+                    priority_index,
+                    row["display_name"].casefold(),
+                    row["actor_id"],
+                )
+            if row["source_priority"]:
+                return (0, priority_index, "", row["actor_id"])
+            return (1, 10**9, row["display_name"].casefold(), row["actor_id"])
+
+        rows.sort(key=sort_key)
+        if limit is not None:
+            rows = rows[: max(0, int(limit))]
+        return rows
+
+    def _fetch_role_rows(self, connection: sqlite3.Connection) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in connection.execute(
+                self._role_select_sql()
+                + " ORDER BY r.display_name COLLATE NOCASE, r.role_id"
+            ).fetchall()
+        ]
+
+    def _sort_roles(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        query: str = "",
+        volume_id: str | None = None,
+        section_id: str | None = None,
+        scene_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        query_key = normalize_label(query)
+
+        def context_rank(row: dict[str, Any]) -> int:
+            same_volume = bool(volume_id and row["volume_id"] == volume_id)
+            same_section = bool(
+                same_volume and section_id and row["section_id"] == section_id
+            )
+            if (
+                row["scope_kind"] == "scene"
+                and same_section
+                and scene_id
+                and row["scene_id"] == scene_id
+            ):
+                return 0
+            if row["scope_kind"] == "story" and same_section:
+                return 1
+            if row["scope_kind"] == "collection":
+                return 2
+            if row["scope_kind"] == "scene" and same_section:
+                return 3
+            return 4
+
+        def sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
+            normalized = row["normalized_name"]
+            if not query_key:
+                match_rank = 0
+            elif normalized == query_key:
+                match_rank = 0
+            elif normalized.startswith(query_key):
+                match_rank = 1
+            else:
+                match_rank = 2
+            return (
+                match_rank,
+                context_rank(row),
+                row["display_name"].casefold(),
+                row["role_id"],
+            )
+
+        rows.sort(key=sort_key)
+        return rows
+
+    def list_roles(
+        self,
+        query: str = "",
+        *,
+        volume_id: str | None = None,
+        section_id: str | None = None,
+        scene_id: str | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = self._fetch_role_rows(connection)
+        query_key = normalize_label(query)
+        if query_key:
+            rows = [row for row in rows if query_key in row["normalized_name"]]
+        rows = self._sort_roles(
+            rows,
+            query=query,
+            volume_id=volume_id,
+            section_id=section_id,
+            scene_id=scene_id,
+        )
+        views = [self._role_view(row) for row in rows]
+        if limit is not None:
+            views = views[: max(0, int(limit))]
+        return views
+
+    def create_role(
+        self,
+        name: str,
+        *,
+        scope_kind: str | None = None,
+        volume_id: str | None = None,
+        section_id: str | None = None,
+        scene_id: str | None = None,
+    ) -> dict[str, Any]:
+        display_name = normalize_required_text(name, "role name")
+        if len(display_name) > 256:
+            raise AnnotationError("role name is too long (max 256 characters)")
+        normalized_name = normalize_label(display_name)
+        if not normalized_name:
+            raise AnnotationError("role name cannot be normalized")
+
+        volume_key = (volume_id or "").strip()
+        section_key = (section_id or "").strip()
+        scene_key = (scene_id or "").strip()
+        if scope_kind is None or not str(scope_kind).strip():
+            scope = "story" if volume_key and section_key else "collection"
+        else:
+            scope = str(scope_kind).strip()
+        if scope not in ROLE_SCOPE_KINDS:
+            raise AnnotationError(
+                "role scope_kind must be one of: " + ", ".join(ROLE_SCOPE_KINDS)
+            )
+        if scope == "collection":
+            volume_key = ""
+            section_key = ""
+            scene_key = ""
+        elif scope == "story":
+            if not volume_key or not section_key:
+                raise AnnotationError(
+                    "story-scoped role requires volume_id and section_id"
+                )
+            volume_key = validate_identifier(volume_key, "volume_id")
+            section_key = validate_identifier(section_key, "section_id")
+            scene_key = ""
+        else:
+            if not volume_key or not section_key or not scene_key:
+                raise AnnotationError(
+                    "scene-scoped role requires volume_id, section_id, and scene_id"
+                )
+            volume_key = validate_identifier(volume_key, "volume_id")
+            section_key = validate_identifier(section_key, "section_id")
+            scene_key = validate_identifier(scene_key, "scene_id")
+
+        role_id = stable_role_id(
+            normalized_name=normalized_name,
+            scope_kind=scope,
+            volume_id=volume_key,
+            section_id=section_key,
+            scene_id=scene_key,
+        )
+        now = utc_now()
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO roles(
+                    role_id, display_name, normalized_name, scope_kind,
+                    volume_id, section_id, scene_id, origin, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)
+                """,
+                (
+                    role_id,
+                    display_name,
+                    normalized_name,
+                    scope,
+                    volume_key,
+                    section_key,
+                    scene_key,
+                    now,
+                    now,
+                ),
+            )
+            created = bool(cursor.rowcount)
+            row = connection.execute(
+                self._role_select_sql() + " WHERE r.role_id = ?", (role_id,)
+            ).fetchone()
+        if row is None:  # pragma: no cover - defensive after insert/select
+            raise AnnotationError(f"failed to create role: {role_id}")
+        result = self._role_view(row)
+        result["created"] = created
+        return result
+
+    def _fetch_cast_role_labels(
+        self,
+        connection: sqlite3.Connection,
+    ) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            """
+            SELECT cc.normalized_key, cc.clean_label, cc.matching_key,
+                   cc.cast_credit_id, cc.source_sheet, cc.excel_row,
+                   cc.item_index, a.display_name AS actor_name
+            FROM cast_credits cc
+            JOIN actors a ON a.actor_id = cc.actor_id
+            WHERE cc.is_active = 1
+            ORDER BY cc.source_sheet, cc.excel_row, cc.item_index, cc.cast_credit_id
+            """
+        ).fetchall()
+        grouped: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = row["normalized_key"]
+            item = grouped.get(key)
+            if item is None:
+                item = {
+                    "normalized_key": key,
+                    "name": row["clean_label"],
+                    "matching_key": row["matching_key"],
+                    "candidate_count": 0,
+                    "actor_names": [],
+                }
+                grouped[key] = item
+            item["candidate_count"] += 1
+            actor_name = row["actor_name"]
+            if actor_name not in item["actor_names"]:
+                item["actor_names"].append(actor_name)
+        labels = list(grouped.values())
+        labels.sort(
+            key=lambda item: (
+                item["name"].casefold(),
+                item["normalized_key"],
+            )
+        )
+        return labels
+
+    def list_cast_role_labels(
+        self,
+        query: str = "",
+        *,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            labels = self._fetch_cast_role_labels(connection)
+        query_key = normalize_label(query)
+        if query_key:
+            labels = [
+                item
+                for item in labels
+                if query_key in item["normalized_key"]
+            ]
+        if limit is not None:
+            labels = labels[: max(0, int(limit))]
+        return labels
+
+    def role_picker_options(
+        self,
+        *,
+        volume_id: str | None = None,
+        section_id: str | None = None,
+        scene_id: str | None = None,
+        query: str = "",
+    ) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            role_rows = self._fetch_role_rows(connection)
+            cast_labels = self._fetch_cast_role_labels(connection)
+            pinned_keys = [
+                row["normalized_key"]
+                for row in connection.execute(
+                    "SELECT normalized_key FROM pinned_roles ORDER BY sort_order, normalized_key"
+                ).fetchall()
+            ]
+            context_section_title = None
+            display_number = None
+            if volume_id:
+                volume_row = connection.execute(
+                    "SELECT display_number FROM volumes WHERE volume_id = ?",
+                    (volume_id,),
+                ).fetchone()
+                if volume_row is not None:
+                    display_number = volume_row["display_number"]
+            if volume_id and section_id:
+                section_row = connection.execute(
+                    """
+                    SELECT s.title
+                    FROM sections s
+                    JOIN text_revisions tr
+                      ON tr.volume_id = s.volume_id
+                     AND tr.text_revision = s.text_revision
+                     AND tr.is_current = 1
+                    WHERE s.volume_id = ? AND s.section_id = ?
+                    LIMIT 1
+                    """,
+                    (volume_id, section_id),
+                ).fetchone()
+                if section_row is not None:
+                    context_section_title = section_row["title"]
+
+        query_key = normalize_label(query)
+        if query_key:
+            role_rows = [
+                row for row in role_rows if query_key in row["normalized_name"]
+            ]
+        role_rows = self._sort_roles(
+            role_rows,
+            query=query,
+            volume_id=volume_id,
+            section_id=section_id,
+            scene_id=scene_id,
+        )
+        saved_views = [self._role_view(row) for row in role_rows]
+        context_keys = {
+            role["normalized_name"]
+            for role in saved_views
+            if (volume_id and role["volume_id"] == volume_id)
+            and (
+                role["scope_kind"] == "story"
+                and role["section_id"] == (section_id or "")
+                or role["scope_kind"] == "scene"
+                and role["section_id"] == (section_id or "")
+                and role["scene_id"] == (scene_id or "")
+            )
+        }
+        context_scope_label = "весь сборник"
+        if volume_id and section_id:
+            parts: list[str] = []
+            parts.append(f"том {display_number}" if display_number is not None else volume_id)
+            section_part = section_id
+            if context_section_title:
+                section_part += f" ({context_section_title})"
+            parts.append(section_part)
+            context_scope_label = " · ".join(parts)
+        if scene_id:
+            context_scope_label += f" · сцена {scene_id}"
+
+        pinned_order = {
+            role_key: index for index, role_key in enumerate(pinned_keys)
+        }
+
+        def saved_relevance(role: dict[str, Any]) -> int:
+            same_volume = bool(volume_id and role["volume_id"] == volume_id)
+            same_section = bool(
+                same_volume and section_id and role["section_id"] == section_id
+            )
+            if (
+                role["scope_kind"] == "scene"
+                and same_section
+                and scene_id
+                and role["scene_id"] == scene_id
+            ):
+                return 0
+            if role["scope_kind"] == "story" and same_section:
+                return 0
+            if role["scope_kind"] == "collection":
+                return 2
+            if role["scope_kind"] == "scene" and same_section:
+                return 3
+            return 4
+
+        options: list[dict[str, Any]] = []
+        for role in saved_views:
+            options.append(
+                {
+                    "value": f"role:{role['role_id']}",
+                    "role_id": role["role_id"],
+                    "name": role["name"],
+                    "normalized_name": role["normalized_name"],
+                    "scope_kind": role["scope_kind"],
+                    "scope_label": role["scope_label"],
+                    "origin": role["origin"],
+                    "candidate_count": None,
+                    "_relevance": saved_relevance(role),
+                }
+            )
+        for label in cast_labels:
+            if label["normalized_key"] in context_keys:
+                continue
+            if query_key and query_key not in label["normalized_key"]:
+                continue
+            options.append(
+                {
+                    "value": f"cast:{label['normalized_key']}",
+                    "role_id": "",
+                    "name": label["name"],
+                    "normalized_name": label["normalized_key"],
+                    "scope_kind": "story" if volume_id and section_id else "collection",
+                    "scope_label": context_scope_label,
+                    "origin": "cast",
+                    "candidate_count": label["candidate_count"],
+                    "_relevance": 1,
+                }
+            )
+        pinned_options = [
+            option
+            for option in options
+            if option["normalized_name"] in pinned_order
+        ]
+        rest_options = [
+            option
+            for option in options
+            if option["normalized_name"] not in pinned_order
+        ]
+        pinned_options.sort(
+            key=lambda option: (
+                pinned_order[option["normalized_name"]],
+                option["_relevance"],
+                option["name"].casefold(),
+                option["value"],
+            )
+        )
+        ordered_options = pinned_options + rest_options
+        for option in ordered_options:
+            option["pinned"] = option["normalized_name"] in pinned_order
+            option["pin_order"] = pinned_order.get(option["normalized_name"])
+            option.pop("_relevance", None)
+        return ordered_options
+
+    @staticmethod
+    def _normalized_limit(limit: int | None, *, default: int | None = None) -> int | None:
+        if limit is None:
+            return default
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise AnnotationError("limit must be a non-negative integer")
+        return limit
+
+    def search_cast_credits(
+        self,
+        query: str = "",
+        *,
+        actor_id: str | None = None,
+        active_only: bool = True,
+        limit: int | None = 200,
+    ) -> list[dict[str, Any]]:
+        limit_value = self._normalized_limit(limit)
+        sql = """
+            SELECT
+                cc.cast_credit_id, cc.cast_snapshot_id, cc.actor_id,
+                cc.source_sheet, cc.excel_row, cc.item_index,
+                cc.credited_person, cc.raw_item, cc.clean_label,
+                cc.matching_key, cc.normalized_key, cc.is_active,
+                cc.created_at, cc.updated_at,
+                a.display_name AS actor_display_name,
+                cs.source_path, cs.source_sha256
+            FROM cast_credits cc
+            JOIN actors a ON a.actor_id = cc.actor_id
+            JOIN cast_snapshots cs ON cs.cast_snapshot_id = cc.cast_snapshot_id
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if active_only:
+            clauses.append("cc.is_active = 1")
+        if actor_id:
+            actor_key = validate_identifier(actor_id, "actor_id")
+            clauses.append("cc.actor_id = ?")
+            params.append(actor_key)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY a.display_name COLLATE NOCASE, cc.excel_row, cc.item_index, cc.cast_credit_id"
+        with self._connection() as connection:
+            rows = [self._cast_credit_view(row) for row in connection.execute(sql, params).fetchall()]
+        query_key = normalize_label(query)
+        if query_key:
+            rows = [
+                row
+                for row in rows
+                if query_key in row["normalized_key"]
+                or query_key in normalize_label(row["actor_name"])
+                or query_key in normalize_label(row["raw_item"])
+                or query_key in normalize_label(row["source_sheet"])
+            ]
+        if limit_value is not None:
+            rows = rows[:limit_value]
+        return rows
+
+    def cast_candidates(
+        self,
+        *,
+        role_id: str | None = None,
+        role_name: str | None = None,
+        role_key: str | None = None,
+        limit: int | None = 100,
+    ) -> list[dict[str, Any]]:
+        limit_value = self._normalized_limit(limit)
+        normalized_key = normalize_label(role_key or role_name or "")
+        if role_id:
+            role_id = validate_identifier(role_id, "role_id")
+            with self._connection() as connection:
+                role_row = connection.execute(
+                    "SELECT normalized_name FROM roles WHERE role_id = ?",
+                    (role_id,),
+                ).fetchone()
+            if role_row is None:
+                raise AnnotationNotFoundError(f"role not found: {role_id}")
+            normalized_key = role_row["normalized_name"]
+        if not normalized_key:
+            return []
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    cc.cast_credit_id, cc.cast_snapshot_id, cc.actor_id,
+                    cc.source_sheet, cc.excel_row, cc.item_index,
+                    cc.credited_person, cc.raw_item, cc.clean_label,
+                    cc.matching_key, cc.normalized_key, cc.is_active,
+                    cc.created_at, cc.updated_at,
+                    a.display_name AS actor_display_name,
+                    cs.source_path, cs.source_sha256
+                FROM cast_credits cc
+                JOIN actors a ON a.actor_id = cc.actor_id
+                JOIN cast_snapshots cs ON cs.cast_snapshot_id = cc.cast_snapshot_id
+                WHERE cc.is_active = 1 AND cc.normalized_key = ?
+                ORDER BY a.display_name COLLATE NOCASE, cc.excel_row, cc.item_index, cc.cast_credit_id
+                """,
+                (normalized_key,),
+            ).fetchall()
+        candidates = [self._cast_credit_view(row) for row in rows]
+        if limit_value is not None:
+            candidates = candidates[:limit_value]
+        return candidates
 
     def import_alignment(
         self,
@@ -2348,6 +3430,72 @@ class AnnotationLibrary:
                 changed.append(field)
         return changed or ["proposal"]
 
+    def _label_options(
+        self,
+        connection: sqlite3.Connection,
+        clip_row: dict[str, Any],
+        review: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        selected_role_id = str(review.get("role_id") or "") if review else ""
+        selected_scene_id = str(review.get("scene_id") or "") if review else ""
+        role_options = self.role_picker_options(
+            volume_id=clip_row["volume_id"],
+            section_id=clip_row["section_id"],
+            scene_id=selected_scene_id or None,
+        )
+        actors = self.list_actors(limit=None)
+        cast_candidates: list[dict[str, Any]] = []
+        if selected_role_id:
+            try:
+                cast_candidates = self.cast_candidates(
+                    role_id=selected_role_id,
+                    limit=None,
+                )
+            except AnnotationNotFoundError:
+                cast_candidates = []
+        scene_rows = connection.execute(
+            """
+            SELECT rv.scene_id, MAX(rv.updated_at) AS last_used_at
+            FROM reviews rv
+            JOIN clips c ON c.clip_id = rv.clip_id
+            WHERE c.volume_id = ? AND rv.scene_id <> ''
+            GROUP BY rv.scene_id
+            ORDER BY MAX(rv.updated_at) DESC, rv.scene_id
+            LIMIT 50
+            """,
+            (clip_row["volume_id"],),
+        ).fetchall()
+        pinned_roles = [
+            row["normalized_key"]
+            for row in connection.execute(
+                "SELECT normalized_key FROM pinned_roles ORDER BY sort_order, normalized_key"
+            ).fetchall()
+        ]
+        cast_links = [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT DISTINCT actor_id, normalized_key AS role_key
+                FROM cast_credits
+                WHERE is_active = 1
+                ORDER BY actor_id, normalized_key
+                """
+            ).fetchall()
+        ]
+        return {
+            "roles": role_options,
+            "actors": actors,
+            "cast_candidates": cast_candidates,
+            "cast_candidates_role_id": selected_role_id,
+            "pinned_roles": pinned_roles,
+            "cast_links": cast_links,
+            "scene_suggestions": [dict(row) for row in scene_rows],
+            "quality_flags": [
+                {"value": value, "label": label}
+                for value, label in QUALITY_FLAG_CATALOG
+            ],
+        }
+
     def get_clip(
         self,
         clip_id: str,
@@ -2468,6 +3616,50 @@ class AnnotationLibrary:
                     "created_at": review_data["created_at"],
                     "updated_at": review_data["updated_at"],
                 }
+                if review_data["role_id"]:
+                    role_row = connection.execute(
+                        self._role_select_sql() + " WHERE r.role_id = ?",
+                        (review_data["role_id"],),
+                    ).fetchone()
+                    review["role"] = (
+                        self._role_view(role_row) if role_row is not None else None
+                    )
+                else:
+                    review["role"] = None
+                if review_data["actor_id"]:
+                    actor_row = connection.execute(
+                        "SELECT * FROM actors WHERE actor_id = ?",
+                        (review_data["actor_id"],),
+                    ).fetchone()
+                    review["actor"] = dict(actor_row) if actor_row is not None else None
+                else:
+                    review["actor"] = None
+                if review_data["cast_credit_id"]:
+                    credit_row = connection.execute(
+                        """
+                        SELECT
+                            cc.cast_credit_id, cc.cast_snapshot_id, cc.actor_id,
+                            cc.source_sheet, cc.excel_row, cc.item_index,
+                            cc.credited_person, cc.raw_item, cc.clean_label,
+                            cc.matching_key, cc.normalized_key, cc.is_active,
+                            cc.created_at, cc.updated_at,
+                            a.display_name AS actor_display_name,
+                            cs.source_path, cs.source_sha256
+                        FROM cast_credits cc
+                        JOIN actors a ON a.actor_id = cc.actor_id
+                        JOIN cast_snapshots cs
+                          ON cs.cast_snapshot_id = cc.cast_snapshot_id
+                        WHERE cc.cast_credit_id = ?
+                        """,
+                        (review_data["cast_credit_id"],),
+                    ).fetchone()
+                    review["cast_credit"] = (
+                        self._cast_credit_view(credit_row)
+                        if credit_row is not None
+                        else None
+                    )
+                else:
+                    review["cast_credit"] = None
 
             history_rows = connection.execute(
                 "SELECT * FROM proposals WHERE clip_id = ? ORDER BY created_at, proposal_id",
@@ -2476,6 +3668,8 @@ class AnnotationLibrary:
             history = [
                 self._proposal_view(connection, dict(item)) for item in history_rows
             ]
+
+            label_options = self._label_options(connection, clip_row, review)
 
             active = bool(queue_context["eligible"])
             return {
@@ -2529,6 +3723,7 @@ class AnnotationLibrary:
                 "changed_fields": changed_fields,
                 "proposal_history": history,
                 "queue": queue_context,
+                "label_options": label_options,
             }
 
     def review_resume(
@@ -3067,7 +4262,27 @@ class AnnotationLibrary:
             else _bool_flag(end_trimmed, False, "end_trimmed")
         )
 
-        flags = [str(flag).strip() for flag in quality_flags or [] if str(flag).strip()]
+        requested_role_id = (
+            None if role_id is None else str(role_id).strip()
+        )
+        requested_actor_id = (
+            None if actor_id is None else str(actor_id).strip()
+        )
+        requested_role_evidence = (
+            None if role_evidence is None else str(role_evidence).strip()
+        )
+        requested_cast_credit_id = (
+            None if cast_credit_id is None else str(cast_credit_id).strip()
+        )
+        requested_scene_id = (
+            None if scene_id is None else str(scene_id).strip()
+        )
+        requested_quality_flags = (
+            None
+            if quality_flags is None
+            else normalize_quality_flags(quality_flags)
+        )
+        requested_notes = None if notes is None else str(notes)
         now = utc_now()
         manifest_files: list[str] = []
         manifest_backups: list[tuple[Path, bool, bytes | None]] = []
@@ -3093,6 +4308,77 @@ class AnnotationLibrary:
                 recording_id=clip_row["recording_id"],
                 segments=requested_segments,
             )
+            existing_data = dict(existing) if existing is not None else None
+            effective_role_id = (
+                requested_role_id
+                if requested_role_id is not None
+                else (existing_data["role_id"] if existing_data else "")
+            )
+            effective_actor_id = (
+                requested_actor_id
+                if requested_actor_id is not None
+                else (existing_data["actor_id"] if existing_data else "")
+            )
+            effective_role_evidence = (
+                requested_role_evidence
+                if requested_role_evidence is not None
+                else (existing_data["role_evidence"] if existing_data else "")
+            )
+            effective_cast_credit_id = (
+                requested_cast_credit_id
+                if requested_cast_credit_id is not None
+                else (existing_data["cast_credit_id"] if existing_data else "")
+            )
+            effective_scene_id = (
+                requested_scene_id
+                if requested_scene_id is not None
+                else (existing_data["scene_id"] if existing_data else "")
+            )
+            if requested_quality_flags is not None:
+                effective_quality_flags = requested_quality_flags
+            elif existing_data is not None:
+                effective_quality_flags = json.loads(
+                    existing_data["quality_flags_json"]
+                )
+            else:
+                effective_quality_flags = []
+
+            if effective_role_id:
+                effective_role_id = validate_identifier(effective_role_id, "role_id")
+                if connection.execute(
+                    "SELECT 1 FROM roles WHERE role_id = ?", (effective_role_id,)
+                ).fetchone() is None:
+                    raise AnnotationError(f"unknown role_id: {effective_role_id}")
+            if effective_actor_id:
+                effective_actor_id = validate_identifier(
+                    effective_actor_id, "actor_id"
+                )
+                if connection.execute(
+                    "SELECT 1 FROM actors WHERE actor_id = ?", (effective_actor_id,)
+                ).fetchone() is None:
+                    raise AnnotationError(f"unknown actor_id: {effective_actor_id}")
+            if effective_cast_credit_id:
+                effective_cast_credit_id = validate_identifier(
+                    effective_cast_credit_id, "cast_credit_id"
+                )
+                credit_row = connection.execute(
+                    "SELECT actor_id FROM cast_credits WHERE cast_credit_id = ?",
+                    (effective_cast_credit_id,),
+                ).fetchone()
+                if credit_row is None:
+                    raise AnnotationError(
+                        f"unknown cast_credit_id: {effective_cast_credit_id}"
+                    )
+                if (
+                    effective_actor_id
+                    and credit_row["actor_id"] != effective_actor_id
+                ):
+                    raise AnnotationError(
+                        "cast_credit_id does not belong to actor_id"
+                    )
+            if effective_scene_id:
+                effective_scene_id = validate_identifier(effective_scene_id, "scene_id")
+
             if existing is None:
                 effective_start_trimmed = (
                     bool(current_proposal["start_trimmed"])
@@ -3121,20 +4407,20 @@ class AnnotationLibrary:
                         canonical_json(normalized_segments),
                         1 if effective_start_trimmed else 0,
                         1 if effective_end_trimmed else 0,
-                        role_id or "",
-                        actor_id or "",
-                        role_evidence or "",
-                        cast_credit_id or "",
-                        scene_id or "",
-                        canonical_json(flags),
-                        notes or "",
+                        effective_role_id or "",
+                        effective_actor_id or "",
+                        effective_role_evidence or "",
+                        effective_cast_credit_id or "",
+                        effective_scene_id or "",
+                        canonical_json(effective_quality_flags),
+                        requested_notes or "",
                         file or "",
                         now,
                         now,
                     ),
                 )
             else:
-                existing_data = dict(existing)
+                assert existing_data is not None
                 fallback_proposal = detail.get("basis_proposal") or current_proposal
                 existing_start_trimmed = existing_data.get("start_trimmed")
                 if existing_start_trimmed is None:
@@ -3184,19 +4470,15 @@ class AnnotationLibrary:
                         canonical_json(normalized_segments),
                         1 if effective_start_trimmed else 0,
                         1 if effective_end_trimmed else 0,
-                        role_id if role_id is not None else existing_data["role_id"],
-                        actor_id if actor_id is not None else existing_data["actor_id"],
-                        role_evidence
-                        if role_evidence is not None
-                        else existing_data["role_evidence"],
-                        cast_credit_id
-                        if cast_credit_id is not None
-                        else existing_data["cast_credit_id"],
-                        scene_id if scene_id is not None else existing_data["scene_id"],
-                        canonical_json(flags)
-                        if quality_flags is not None
-                        else existing_data["quality_flags_json"],
-                        notes if notes is not None else existing_data["notes"],
+                        effective_role_id or "",
+                        effective_actor_id or "",
+                        effective_role_evidence or "",
+                        effective_cast_credit_id or "",
+                        effective_scene_id or "",
+                        canonical_json(effective_quality_flags),
+                        requested_notes
+                        if requested_notes is not None
+                        else existing_data["notes"],
                         file if file is not None else existing_data["file"],
                         now,
                         clip_id,
@@ -3272,6 +4554,7 @@ class AnnotationLibrary:
                 ORDER BY rs.recording_id, rs.position
                 """
             ).fetchall()
+        cast_info = self.cast_summary()
 
         alignment_active_rows = [row for row in current_rows if self._is_active(row)]
         skipped_rows = [row for row in alignment_active_rows if row.get("skipped_at")]
@@ -3379,6 +4662,7 @@ class AnnotationLibrary:
             "volumes": volume_views,
             "recordings": recording_views,
             "alignment_runs": latest_runs,
+            "cast": cast_info,
             "counts": {
                 "current_targets": len(current_rows),
                 "queue_items": len(active_rows),
@@ -3406,5 +4690,8 @@ class AnnotationLibrary:
                 "active_unreviewed": len(active_rows) - len(active_reviewed),
                 "proposal_changed": len(changed_reviews),
                 "retained_reviews": len(retained_reviews),
+                "actors": cast_info["actors"],
+                "roles": cast_info["roles"],
+                "cast_credits": cast_info["credits_active"],
             },
         }

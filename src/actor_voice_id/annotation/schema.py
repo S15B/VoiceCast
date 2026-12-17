@@ -243,6 +243,64 @@ CREATE TABLE IF NOT EXISTS skipped_clips (
     FOREIGN KEY (clip_id) REFERENCES clips(clip_id)
 );
 
+CREATE TABLE IF NOT EXISTS actors (
+    actor_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    normalized_name TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+    role_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    normalized_name TEXT NOT NULL,
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('collection', 'story', 'scene')),
+    volume_id TEXT NOT NULL DEFAULT '',
+    section_id TEXT NOT NULL DEFAULT '',
+    scene_id TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('cast', 'manual')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pinned_roles (
+    normalized_key TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL,
+    pinned_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cast_snapshots (
+    cast_snapshot_id TEXT PRIMARY KEY,
+    source_path TEXT NOT NULL,
+    source_sha256 TEXT NOT NULL UNIQUE,
+    size_bytes INTEGER NOT NULL,
+    row_count INTEGER NOT NULL,
+    columns_json TEXT NOT NULL,
+    first_imported_at TEXT NOT NULL,
+    last_imported_at TEXT NOT NULL,
+    import_count INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS cast_credits (
+    cast_credit_id TEXT PRIMARY KEY,
+    cast_snapshot_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    source_sheet TEXT NOT NULL DEFAULT '',
+    excel_row INTEGER,
+    item_index INTEGER,
+    credited_person TEXT NOT NULL,
+    raw_item TEXT NOT NULL DEFAULT '',
+    clean_label TEXT NOT NULL,
+    matching_key TEXT NOT NULL,
+    normalized_key TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (cast_snapshot_id) REFERENCES cast_snapshots(cast_snapshot_id),
+    FOREIGN KEY (actor_id) REFERENCES actors(actor_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_text_revisions_current
     ON text_revisions(volume_id, is_current);
 CREATE INDEX IF NOT EXISTS idx_sections_order
@@ -259,6 +317,18 @@ CREATE INDEX IF NOT EXISTS idx_alignment_items_run
     ON alignment_items(alignment_run_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_basis
     ON reviews(basis_proposal_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_roles_identity
+    ON roles(normalized_name, scope_kind, volume_id, section_id, scene_id);
+CREATE INDEX IF NOT EXISTS idx_roles_scope
+    ON roles(scope_kind, volume_id, section_id, scene_id);
+CREATE INDEX IF NOT EXISTS idx_pinned_roles_order
+    ON pinned_roles(sort_order, normalized_key);
+CREATE INDEX IF NOT EXISTS idx_cast_credits_role
+    ON cast_credits(normalized_key, is_active);
+CREATE INDEX IF NOT EXISTS idx_cast_credits_actor
+    ON cast_credits(actor_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_cast_credits_snapshot
+    ON cast_credits(cast_snapshot_id);
 """
 
 

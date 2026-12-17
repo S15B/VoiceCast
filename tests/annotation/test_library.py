@@ -19,6 +19,7 @@ try:  # pragma: no cover - supports both discovery roots
     from .fixtures import (
         alignment_rows,
         write_alignment_jsonl,
+        write_cast_credits_csv,
         write_text_jsonl,
         write_tiny_mp3,
         write_two_section_text_jsonl,
@@ -27,6 +28,7 @@ except ImportError:  # pragma: no cover
     from fixtures import (
         alignment_rows,
         write_alignment_jsonl,
+        write_cast_credits_csv,
         write_text_jsonl,
         write_tiny_mp3,
         write_two_section_text_jsonl,
@@ -56,6 +58,7 @@ class AnnotationLibraryTests(unittest.TestCase):
         self.align_v1 = write_alignment_jsonl(
             self.tmp / "align-v1.jsonl", alignment_rows(self.audio_a, self.audio_b)
         )
+        self.cast_csv = write_cast_credits_csv(self.tmp / "cast_credits.csv")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -956,6 +959,275 @@ class AnnotationLibraryTests(unittest.TestCase):
         ]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["review_revision"], 4)
+
+    def test_cast_import_is_idempotent_and_preserves_review_labels(self) -> None:
+        self._import()
+        clip_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        first_import = self.library.import_cast_credits(self.cast_csv)
+        self.assertEqual(first_import["rows"], 4)
+        self.assertEqual(first_import["actors_created"], 3)
+        self.assertEqual(first_import["credits_created"], 4)
+        self.assertEqual(first_import["role_labels"], 3)
+        self.assertFalse(first_import["reimported"])
+
+        bridge_credit = self.library.search_cast_credits(
+            query="староста", limit=None
+        )
+        self.assertEqual(len(bridge_credit), 3)
+        anna_credit = next(
+            item
+            for item in bridge_credit
+            if item["actor_name"] == "Анна Петрова"
+            and item["clean_label"] == "староста деревни"
+        )
+        self.assertEqual(anna_credit["source_sheet"], "Лист1")
+        self.assertEqual(anna_credit["excel_row"], 10)
+        self.assertEqual(anna_credit["item_index"], 1)
+        self.assertEqual(anna_credit["raw_item"], " староста деревни")
+        self.assertEqual(anna_credit["matching_key"], "староста деревни")
+        self.assertEqual(
+            anna_credit["provenance"], "Лист1 · строка 10 · п. 1"
+        )
+
+        candidates = self.library.cast_candidates(
+            role_key="староста деревни", limit=None
+        )
+        self.assertEqual(
+            [item["actor_name"] for item in candidates],
+            ["Анна Петрова", "Борис Иванов"],
+        )
+        role = self.library.create_role(
+            "староста деревни",
+            scope_kind="story",
+            volume_id="vol-1",
+            section_id="sec-0001",
+        )
+        saved = self.library.save_review(
+            clip_id,
+            role_id=role["role_id"],
+            actor_id=anna_credit["actor_id"],
+            cast_credit_id=anna_credit["cast_credit_id"],
+            role_evidence="Ремарка и контекст сцены",
+            scene_id="scene-01",
+            quality_flags=["music", "overlapping_speakers"],
+            notes="Проверено на слух",
+        )
+        self.assertEqual(saved["review"]["role"]["display_name"], "староста деревни")
+        self.assertEqual(saved["review"]["role"]["scope_kind"], "story")
+        self.assertEqual(saved["review"]["actor"]["display_name"], "Анна Петрова")
+        self.assertEqual(
+            saved["review"]["cast_credit"]["source_sheet"], "Лист1"
+        )
+        self.assertEqual(saved["review"]["role_evidence"], "Ремарка и контекст сцены")
+        self.assertEqual(saved["review"]["scene_id"], "scene-01")
+        self.assertEqual(
+            saved["review"]["quality_flags"],
+            ["music", "overlapping_speakers"],
+        )
+
+        second_import = self.library.import_cast_credits(self.cast_csv)
+        self.assertTrue(second_import["reimported"])
+        self.assertEqual(second_import["actors_created"], 0)
+        self.assertEqual(second_import["credits_created"], 0)
+        self.assertEqual(second_import["credits_existing"], 4)
+        self.assertEqual(second_import["import_count"], 2)
+
+        reopened = AnnotationLibrary(self.workspace, self.manifests)
+        reopened_review = reopened.get_clip(clip_id)["review"]
+        self.assertEqual(reopened_review["role_id"], role["role_id"])
+        self.assertEqual(reopened_review["actor_id"], anna_credit["actor_id"])
+        self.assertEqual(
+            reopened_review["cast_credit_id"], anna_credit["cast_credit_id"]
+        )
+        self.assertEqual(reopened_review["scene_id"], "scene-01")
+        self.assertEqual(
+            reopened_review["quality_flags"],
+            ["music", "overlapping_speakers"],
+        )
+        manifest_rows = [
+            json.loads(line)
+            for line in Path(saved["manifest_files"][0])
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ]
+        self.assertEqual(manifest_rows[0]["role_id"], role["role_id"])
+        self.assertEqual(manifest_rows[0]["actor_id"], anna_credit["actor_id"])
+        self.assertEqual(
+            manifest_rows[0]["cast_credit_id"], anna_credit["cast_credit_id"]
+        )
+        self.assertEqual(manifest_rows[0]["role_evidence"], "Ремарка и контекст сцены")
+
+    def test_roles_keep_story_and_scene_scope_and_are_reusable(self) -> None:
+        self._import(volume_id="vol-1", volume_number=1, recording_id="rec-1")
+        align_v2 = write_alignment_jsonl(
+            self.tmp / "align-v2.jsonl", alignment_rows(self.audio_a, self.audio_b)
+        )
+        self._import(
+            volume_id="vol-2",
+            volume_number=2,
+            recording_id="rec-2",
+            text_path=self.text_v2,
+            alignment_path=align_v2,
+        )
+        first = self.library.create_role(
+            "староста",
+            scope_kind="story",
+            volume_id="vol-1",
+            section_id="sec-0001",
+        )
+        repeated = self.library.create_role(
+            "Староста",
+            scope_kind="story",
+            volume_id="vol-1",
+            section_id="sec-0001",
+        )
+        second = self.library.create_role(
+            "староста",
+            scope_kind="story",
+            volume_id="vol-2",
+            section_id="sec-0001",
+        )
+        scene_one = self.library.create_role(
+            "староста",
+            scope_kind="scene",
+            volume_id="vol-1",
+            section_id="sec-0001",
+            scene_id="scene-01",
+        )
+        scene_two = self.library.create_role(
+            "староста",
+            scope_kind="scene",
+            volume_id="vol-1",
+            section_id="sec-0001",
+            scene_id="scene-02",
+        )
+        self.assertTrue(first["created"])
+        self.assertFalse(repeated["created"])
+        self.assertEqual(first["role_id"], repeated["role_id"])
+        self.assertNotEqual(first["role_id"], second["role_id"])
+        self.assertNotEqual(scene_one["role_id"], scene_two["role_id"])
+        self.assertIn("том 1", first["scope_label"])
+        self.assertIn("том 2", second["scope_label"])
+        self.assertIn("сцена scene-01", scene_one["scope_label"])
+        self.assertIn("сцена scene-02", scene_two["scope_label"])
+
+        first_clip = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        second_clip = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s002"
+        )["clip_id"]
+        self.library.save_review(first_clip, role_id=first["role_id"])
+        self.library.save_review(
+            second_clip,
+            role_id=first["role_id"],
+            scene_id="scene-01",
+        )
+        reopened = AnnotationLibrary(self.workspace, self.manifests)
+        self.assertEqual(
+            reopened.get_clip(first_clip)["review"]["role_id"], first["role_id"]
+        )
+        second_review = reopened.get_clip(second_clip)["review"]
+        self.assertEqual(second_review["role_id"], first["role_id"])
+        self.assertEqual(second_review["scene_id"], "scene-01")
+        options = reopened.list_roles(query="староста")
+        self.assertEqual(
+            {item["role_id"] for item in options},
+            {first["role_id"], second["role_id"], scene_one["role_id"], scene_two["role_id"]},
+        )
+
+    def test_review_labels_allow_unknown_values_and_validate_references(self) -> None:
+        self._import()
+        self.library.import_cast_credits(self.cast_csv)
+        clip_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        unknown = self.library.save_review(
+            clip_id,
+            role_id="",
+            actor_id="",
+            cast_credit_id="",
+            notes="Роль и актёр пока неизвестны",
+        )
+        self.assertEqual(unknown["review"]["role_id"], "")
+        self.assertEqual(unknown["review"]["actor_id"], "")
+        self.assertEqual(unknown["review"]["notes"], "Роль и актёр пока неизвестны")
+
+        candidate = self.library.cast_candidates(
+            role_key="матрос", limit=None
+        )[0]
+        other_actor = self.library.list_actors(query="Борис")[0]
+        with self.assertRaisesRegex(AnnotationError, "unknown role_id"):
+            self.library.save_review(clip_id, role_id="role-missing")
+        with self.assertRaisesRegex(AnnotationError, "unknown actor_id"):
+            self.library.save_review(clip_id, actor_id="actor-missing")
+        with self.assertRaisesRegex(AnnotationError, "unknown cast_credit_id"):
+            self.library.save_review(clip_id, cast_credit_id="credit-missing")
+        with self.assertRaisesRegex(AnnotationError, "does not belong"):
+            self.library.save_review(
+                clip_id,
+                actor_id=other_actor["actor_id"],
+                cast_credit_id=candidate["cast_credit_id"],
+            )
+        with self.assertRaises(AnnotationError):
+            self.library.save_review(clip_id, scene_id="scene with spaces")
+
+        saved = self.library.save_review(
+            clip_id,
+            actor_id=candidate["actor_id"],
+            cast_credit_id=candidate["cast_credit_id"],
+            role_evidence="Каст указывает исполнителя",
+            scene_id="scene-02",
+            quality_flags=["strong_effects", "strong_effects", "custom_flag"],
+            notes="Актёр подтверждён, роль не указана",
+        )
+        self.assertEqual(saved["review"]["role_id"], "")
+        self.assertEqual(saved["review"]["actor_id"], candidate["actor_id"])
+        self.assertEqual(
+            saved["review"]["cast_credit_id"], candidate["cast_credit_id"]
+        )
+        self.assertEqual(
+            saved["review"]["quality_flags"], ["strong_effects", "custom_flag"]
+        )
+
+    def test_role_pins_persist_and_expose_cast_links(self) -> None:
+        self._import()
+        self.library.import_cast_credits(self.cast_csv)
+        self.assertEqual(
+            self.library.list_pinned_role_keys(),
+            ["янгфанхофен", "бельзедор", "майно дегатти"],
+        )
+
+        self.library.set_role_pin("матрос", True)
+        options = self.library.role_picker_options(
+            volume_id="vol-1", section_id="sec-0001"
+        )
+        self.assertEqual(options[0]["value"], "cast:матрос")
+        self.assertTrue(options[0]["pinned"])
+
+        self.library.set_role_pin("бельзедор", False)
+        reopened = AnnotationLibrary(self.workspace, self.manifests)
+        self.assertEqual(
+            reopened.list_pinned_role_keys(),
+            ["янгфанхофен", "майно дегатти", "матрос"],
+        )
+        clip_id = reopened.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0002-s001"
+        )["clip_id"]
+        label_options = reopened.get_clip(clip_id)["label_options"]
+        self.assertEqual(
+            label_options["pinned_roles"],
+            ["янгфанхофен", "майно дегатти", "матрос"],
+        )
+        links = {
+            (item["actor_id"], item["role_key"])
+            for item in label_options["cast_links"]
+        }
+        anna = reopened.list_actors(query="Анна")[0]
+        self.assertIn((anna["actor_id"], "матрос"), links)
+        self.assertIn((anna["actor_id"], "староста деревни"), links)
 
     def test_invalid_alignment_target_raises_import_error(self) -> None:
         invalid = write_alignment_jsonl(
