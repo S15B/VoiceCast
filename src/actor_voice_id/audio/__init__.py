@@ -1,0 +1,50 @@
+"""Audio source inspection and bounded decoding."""
+
+from .source import (
+    AudioDecodeError,
+    DependencyError,
+    SourceIdentity,
+    SourceProbe,
+    _probe_source_live,
+    _sha256_file,
+    _source_identity,
+    _stream_origin_seconds,
+    probe_source_live,
+    sha256_file,
+    source_identity,
+    stream_origin_seconds,
+)
+from .decode import (
+    CHANNELS,
+    DECODE_STOP_GUARD_SECONDS,
+    MAX_UNDERRUN_SECONDS,
+    SAMPLE_FORMAT,
+    SAMPLE_RATE,
+    SEEK_PREROLL_SECONDS,
+    _decode_window_live,
+    _frame_abs_seconds,
+    _seek_stream,
+    decode_window_live,
+    frame_abs_seconds,
+    seek_stream,
+)
+
+__all__ = [
+    "AudioDecodeError",
+    "CHANNELS",
+    "DECODE_STOP_GUARD_SECONDS",
+    "DependencyError",
+    "MAX_UNDERRUN_SECONDS",
+    "SAMPLE_FORMAT",
+    "SAMPLE_RATE",
+    "SEEK_PREROLL_SECONDS",
+    "SourceIdentity",
+    "SourceProbe",
+    "decode_window_live",
+    "frame_abs_seconds",
+    "probe_source_live",
+    "seek_stream",
+    "sha256_file",
+    "source_identity",
+    "stream_origin_seconds",
+]

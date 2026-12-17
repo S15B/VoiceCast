@@ -1,0 +1,26 @@
+.venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/
+.DS_Store
+
+# Локальные данные исследования и результаты
+data/
+artifacts/
+outputs/
+
+# Локальные заметки и инструкции для агентов
+.agents/
+.codex/
+*.[mM][dD]
+![rR][eE][aA][dD][mM][eE].[mM][dD]
