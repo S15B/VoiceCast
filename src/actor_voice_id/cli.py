@@ -37,6 +37,7 @@ from .alignment import (
     align_files,
     build_summary as build_alignment_summary,
 )
+from .annotation.models import DEFAULT_MANIFESTS_DIR, DEFAULT_WORKSPACE
 from .audio.source import AudioDecodeError, DependencyError
 from .text.fb2 import InputError
 from .text.parse import (
@@ -216,7 +217,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "status=found|not_found. Found records have ordered segments with audio_file, "
             "start_sec, end_sec plus start_trimmed/end_trimmed flags. Not-found records have "
             "segments=[] and a reason (too_short_to_disambiguate, ambiguous_match, or "
-            "no_reliable_match)."
+            "no_reliable_match).\n\n"
+            "METADATA: when --output is a file, align writes <output>.metadata.json with "
+            "book and ASR input hashes, model revisions, runtime/ASR settings, selected "
+            "sections, output hash, and counts. Use --metadata-output to choose another path."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -265,6 +269,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output JSONL path (default: - for stdout).",
     )
     align.add_argument(
+        "--metadata-output",
+        type=Path,
+        default=None,
+        help=(
+            "Reproducible alignment metadata sidecar path (default: "
+            "<output>.metadata.json when --output is a file)."
+        ),
+    )
+    align.add_argument(
         "--section",
         "--section-id",
         dest="section_options",
@@ -289,6 +302,38 @@ def _build_parser() -> argparse.ArgumentParser:
         "--version",
         action="version",
         version=f"{ALIGNER_NAME} {ALIGNER_VERSION}",
+    )
+
+    app = subparsers.add_parser(
+        "app",
+        description=(
+            "Start the local annotation application for importing existing alignments, "
+            "browsing the queue, and retaining reviewed proposals."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    app.add_argument(
+        "--workspace",
+        type=Path,
+        default=DEFAULT_WORKSPACE,
+        help="Configurable local SQLite workspace (default: data/annotation).",
+    )
+    app.add_argument(
+        "--manifests-dir",
+        type=Path,
+        default=DEFAULT_MANIFESTS_DIR,
+        help="Root for generated review JSONL manifests (default: manifests).",
+    )
+    app.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Local interface to bind (default: 127.0.0.1).",
+    )
+    app.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="TCP port to bind; use 0 to select a free port (default: 8765).",
     )
     return parser
 
@@ -332,6 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 asr_paths,
                 output_path=args.output,
                 section_ids=section_ids or None,
+                metadata_output_path=args.metadata_output,
             )
         except (AlignmentError, OSError, json.JSONDecodeError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -346,6 +392,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 file=sys.stderr,
             )
+        return 0
+
+    if args.command == "app":
+        from .annotation import AnnotationError, AnnotationLibrary, serve
+
+        if not 0 <= args.port <= 65535:
+            print("annotation app: error: port must be between 0 and 65535", file=sys.stderr)
+            return 1
+        try:
+            library = AnnotationLibrary(args.workspace, args.manifests_dir)
+            serve(library, host=args.host, port=args.port)
+        except (AnnotationError, OSError) as exc:
+            print(f"annotation app: error: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     try:

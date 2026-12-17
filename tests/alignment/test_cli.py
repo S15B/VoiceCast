@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from actor_voice_id import cli
+from actor_voice_id.artifacts import sha256_file
 
 
 def _book_record(section_id: str, paragraph_id: str, tokens: list[str]) -> dict[str, object]:
@@ -146,6 +147,98 @@ class AlignCLITests(unittest.TestCase):
         self.assertEqual(option_stdout, "")
         self.assertEqual(stderr, "")
         self.assertEqual(output_path.read_text(encoding="utf-8"), stdout)
+        sidecar = Path(str(output_path) + ".metadata.json")
+        self.assertTrue(sidecar.is_file())
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["selected_sections"], ["sec-0002"])
+        self.assertEqual(metadata["output"]["sha256"], sha256_file(output_path))
+
+    def test_metadata_sidecar_contains_model_settings_and_input_hashes(self) -> None:
+        asr_path = self.asr_dir / "with-metadata.json"
+        payload = _asr_document(
+            "story-1-2.mp3",
+            [("второй", 1.0, 1.4), ("отрывок", 1.4, 1.8), ("текста", 1.8, 2.2)],
+        )
+        payload.update(
+            {
+                "schema_version": 1,
+                "source": {
+                    "path": "story-1-2.mp3",
+                    "sha256": "audio-sha",
+                    "probe": {"usable_duration_seconds": 100.0},
+                },
+                "selection": {"effective_start_seconds": 0.0, "effective_end_seconds": 60.0},
+                "windowing": {
+                    "window_seconds": 30.0,
+                    "overlap_seconds": 5.0,
+                    "windows": [{"index": 0}],
+                },
+                "model": {
+                    "selector": "base",
+                    "repo_id": "Systran/faster-whisper-base",
+                    "resolved_revision": "rev-test",
+                },
+                "runtime": {"device": "cpu", "compute_type": "int8"},
+                "asr_settings": {"language": "ru", "beam_size": 5},
+                "packages": {"faster-whisper": "1.2.1"},
+            }
+        )
+        asr_path.write_text(json.dumps(payload), encoding="utf-8")
+        output_path = self.tmp / "with-metadata.jsonl"
+
+        code, stdout, stderr = self._invoke(
+            [
+                "align",
+                str(self.book_path),
+                str(asr_path),
+                "--sections",
+                "sec-0002",
+                "--output",
+                str(output_path),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "")
+
+        sidecar = Path(str(output_path) + ".metadata.json")
+        self.assertTrue(sidecar.is_file())
+        metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["schema_version"], 1)
+        self.assertEqual(metadata["alignment"]["aligner"], "align.py")
+        self.assertEqual(metadata["book"]["sha256"], sha256_file(self.book_path))
+        self.assertEqual(metadata["selected_sections"], ["sec-0002"])
+        self.assertEqual(metadata["summary"]["found"], 1)
+        self.assertEqual(metadata["output"]["sha256"], sha256_file(output_path))
+        asr_input = metadata["asr_inputs"][0]
+        self.assertEqual(asr_input["sha256"], sha256_file(asr_path))
+        self.assertEqual(asr_input["document_count"], 1)
+        document = asr_input["documents"][0]
+        self.assertEqual(document["model"]["resolved_revision"], "rev-test")
+        self.assertEqual(document["runtime"]["compute_type"], "int8")
+        self.assertEqual(document["asr_settings"]["language"], "ru")
+        self.assertEqual(document["source"]["sha256"], "audio-sha")
+        self.assertEqual(document["windowing"]["windows_recorded"], 1)
+        self.assertEqual(document["result_summary"]["word_count"], 3)
+
+        custom_metadata = self.tmp / "custom-alignment-metadata.json"
+        code, stdout, stderr = self._invoke(
+            [
+                "align",
+                str(self.book_path),
+                str(asr_path),
+                "--sections",
+                "sec-0002",
+                "--metadata-output",
+                str(custom_metadata),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(stdout.endswith("\n"))
+        self.assertEqual(stderr, "")
+        self.assertTrue(custom_metadata.is_file())
+        custom = json.loads(custom_metadata.read_text(encoding="utf-8"))
+        self.assertEqual(custom["output"]["path"], "-")
 
     def test_asr_directory_uses_natural_filename_order(self) -> None:
         code, stdout, stderr = self._invoke(

@@ -6,7 +6,7 @@ from .models import (
     ALIGNMENT_ALGORITHM,
     AlignmentError,
 )
-from .pipeline import align_files, align_records, build_summary
+from .pipeline import alignment_metadata_path, align_files, align_records, build_summary
 
 __all__ = [
     "ALIGNER_NAME",
@@ -14,6 +14,7 @@ __all__ = [
     "ALIGNMENT_ALGORITHM",
     "AlignmentError",
     "align_files",
+    "alignment_metadata_path",
     "align_records",
     "build_summary",
 ]

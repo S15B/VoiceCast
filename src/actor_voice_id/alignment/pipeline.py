@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from ..artifacts import write_jsonl
+from ..artifacts import sha256_file, write_json, write_jsonl
 from .evaluation import (
     _OccurrenceIndex,
     _build_bracket_context,
@@ -21,7 +22,7 @@ from .inputs import (
     _load_jsonl,
     _select_targets,
 )
-from .models import AlignmentError
+from .models import ALIGNER_NAME, ALIGNER_VERSION, ALIGNMENT_ALGORITHM, AlignmentError
 from .streams import _align_streams
 
 
@@ -107,11 +108,163 @@ def align_records(
     return results
 
 
+def alignment_metadata_path(output_path: str | Path) -> Path | None:
+    """Return the default per-output metadata sidecar path."""
+    if str(output_path) == "-":
+        return None
+    path = Path(output_path)
+    return path.with_name(path.name + ".metadata.json")
+
+
+def _selected_section_order(
+    book_records: Sequence[dict[str, Any]],
+    section_ids: Sequence[str] | str | None,
+) -> tuple[list[str], list[str] | None]:
+    discovered: list[str] = []
+    for record in book_records:
+        if not isinstance(record, dict):
+            continue
+        if record.get("record_kind") not in ("section", "paragraph", "direct_speech"):
+            continue
+        section_id = record.get("section_id")
+        if isinstance(section_id, str) and section_id not in discovered:
+            discovered.append(section_id)
+    if section_ids is None:
+        requested = None
+    elif isinstance(section_ids, str):
+        requested = [section_ids]
+    else:
+        requested = list(section_ids)
+    if requested is None:
+        return list(discovered), None
+    requested_set = set(requested)
+    return [section_id for section_id in discovered if section_id in requested_set], requested
+
+
+def _book_provenance(book_path: Path, book_records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    document = next(
+        (
+            record
+            for record in book_records
+            if isinstance(record, dict) and record.get("record_kind") == "document"
+        ),
+        None,
+    )
+    first_record = next(
+        (record for record in book_records if isinstance(record, dict) and record),
+        {},
+    )
+    parser = document.get("parser") if isinstance(document, dict) else None
+    schema = document.get("schema") if isinstance(document, dict) else None
+    provenance = document.get("provenance") if isinstance(document, dict) else None
+    if parser is None:
+        parser = first_record.get("parser")
+    if schema is None:
+        schema = first_record.get("schema")
+    if provenance is None:
+        provenance = first_record.get("provenance")
+    resolved = book_path.resolve()
+    return {
+        "path": str(resolved),
+        "sha256": sha256_file(resolved),
+        "size_bytes": resolved.stat().st_size,
+        "schema": schema,
+        "parser": parser,
+        "source_provenance": provenance if isinstance(provenance, dict) else None,
+    }
+
+
+def _asr_document_provenance(document: dict[str, Any]) -> dict[str, Any]:
+    keys = (
+        "schema_version",
+        "created_at_utc",
+        "status",
+        "source",
+        "selection",
+        "model",
+        "runtime",
+        "asr_settings",
+        "packages",
+        "reconciliation",
+    )
+    result = {key: document[key] for key in keys if key in document}
+    windowing = document.get("windowing")
+    if isinstance(windowing, dict):
+        window_result = {
+            key: value for key, value in windowing.items() if key != "windows"
+        }
+        windows = windowing.get("windows")
+        if isinstance(windows, list):
+            window_result["windows_recorded"] = len(windows)
+        result["windowing"] = window_result
+    result_payload = document.get("result")
+    if isinstance(result_payload, dict):
+        words = result_payload.get("words")
+        result["result_summary"] = {
+            "language": result_payload.get("language"),
+            "word_count": len(words) if isinstance(words, list) else None,
+        }
+    else:
+        words = document.get("words")
+        if isinstance(words, list):
+            result["result_summary"] = {"word_count": len(words)}
+    return result
+
+
+def _asr_input_provenance(path: Path, documents: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    resolved = path.resolve()
+    return {
+        "path": str(resolved),
+        "sha256": sha256_file(resolved),
+        "size_bytes": resolved.stat().st_size,
+        "document_count": len(documents),
+        "documents": [_asr_document_provenance(document) for document in documents],
+    }
+
+
+def _build_alignment_metadata(
+    *,
+    book_path: Path,
+    book_records: Sequence[dict[str, Any]],
+    asr_inputs: Sequence[dict[str, Any]],
+    selected_sections: Sequence[str],
+    requested_sections: Sequence[str] | None,
+    summary: dict[str, Any],
+    output_path: str,
+) -> dict[str, Any]:
+    output_metadata: dict[str, Any] = {"path": output_path}
+    if output_path != "-":
+        resolved_output = Path(output_path).resolve()
+        output_metadata.update(
+            {
+                "path": str(resolved_output),
+                "sha256": sha256_file(resolved_output),
+                "size_bytes": resolved_output.stat().st_size,
+            }
+        )
+    return {
+        "schema_version": 1,
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "alignment": {
+            "aligner": ALIGNER_NAME,
+            "version": ALIGNER_VERSION,
+            "algorithm": ALIGNMENT_ALGORITHM,
+        },
+        "book": _book_provenance(book_path, book_records),
+        "requested_sections": list(requested_sections) if requested_sections is not None else None,
+        "selected_sections": list(selected_sections),
+        "asr_inputs": list(asr_inputs),
+        "summary": summary,
+        "output": output_metadata,
+    }
+
+
 def align_files(
     book_path: str | Path,
     asr_paths: Iterable[str | Path] | str | Path,
     output_path: str | Path = "-",
     section_ids: Sequence[str] | None = None,
+    metadata_output_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     book_path_obj = Path(book_path)
     if isinstance(asr_paths, (str, Path)):
@@ -120,18 +273,49 @@ def align_files(
         asr_path_objs = [Path(path) for path in asr_paths]
 
     output_path_str = str(output_path)
+    output_resolved: Path | None = None
     if output_path_str != "-":
-        resolved_output = Path(output_path_str).resolve()
+        output_resolved = Path(output_path_str).resolve()
         input_paths = [book_path_obj, *asr_path_objs]
-        if any(resolved_output == path.resolve() for path in input_paths):
+        if any(output_resolved == path.resolve() for path in input_paths):
             raise AlignmentError("output path must differ from every input path")
+
+    metadata_path = (
+        Path(metadata_output_path)
+        if metadata_output_path is not None
+        else alignment_metadata_path(output_path_str)
+    )
+    if metadata_path is not None:
+        resolved_metadata = metadata_path.resolve()
+        forbidden_paths = [book_path_obj.resolve(), *(path.resolve() for path in asr_path_objs)]
+        if output_resolved is not None:
+            forbidden_paths.append(output_resolved)
+        if any(resolved_metadata == path for path in forbidden_paths):
+            raise AlignmentError(
+                "metadata output path must differ from every input and alignment output path"
+            )
 
     book_records = _load_jsonl(book_path_obj)
     asr_documents: list[dict[str, Any]] = []
+    asr_inputs: list[dict[str, Any]] = []
     for asr_path in asr_path_objs:
-        asr_documents.extend(_load_asr_documents(asr_path))
+        documents = _load_asr_documents(asr_path)
+        asr_documents.extend(documents)
+        asr_inputs.append(_asr_input_provenance(asr_path, documents))
     records = align_records(book_records, asr_documents, section_ids=section_ids)
     write_jsonl(records, output_path_str)
+    if metadata_path is not None:
+        selected_sections, requested_sections = _selected_section_order(book_records, section_ids)
+        metadata = _build_alignment_metadata(
+            book_path=book_path_obj,
+            book_records=book_records,
+            asr_inputs=asr_inputs,
+            selected_sections=selected_sections,
+            requested_sections=requested_sections,
+            summary=build_summary(records),
+            output_path=output_path_str,
+        )
+        write_json(metadata, str(metadata_path))
     return records
 
 
