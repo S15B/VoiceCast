@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoiceCast · Аудиотека</title>
+<link rel="stylesheet" href="/style.css?v=7">
+<link rel="icon" href="data:,">
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+<symbol id="wave" viewBox="0 0 24 24"><path d="M2 10v4m4-8v12m4-16v20m4-15v10m4-13v16m4-10v4"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4v16l13-8z"/></symbol>
+<symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+</svg>
+<header><strong><svg><use href="#wave"/></svg>VoiceCast</strong><small id="status">Подключение…</small></header>
+<main id="drop">
+<aside>
+<div class="row"><h2>Оглавление</h2><span id="count"></span></div>
+<input type="file" id="file" accept=".zip,.wav,.mp3,.flac" multiple hidden>
+<button id="choose">＋ Добавить книги</button>
+<p>Перетащите ZIP, MP3, WAV или FLAC</p>
+<div id="notice" role="status"></div>
+<input id="search" type="search" placeholder="Найти рассказ или часть" aria-label="Поиск по оглавлению" hidden>
+<nav id="list"><p>Здесь появятся рассказы и части из выбранных книг.</p></nav>
+</aside>
+<article>
+<div class="cover">
+<div><small id="section">Аудиокнига</small>
+<h1 id="name">Откройте книгу</h1><div id="meta">Можно выбрать несколько архивов сразу.</div></div>
+<svg class="art" viewBox="0 0 240 180" aria-hidden="true">
+<circle cx="142" cy="74" r="63" fill="#ed6338"/>
+<path id="pages" fill="none" stroke="currentColor" stroke-width="2.1"/>
+<path d="M10 150Q75 134 120 165Q165 134 230 150M10 156Q75 140 120 171Q165 140 230 156" fill="none" stroke="currentColor" stroke-width="3"/>
+</svg></div>
+<audio id="audio"></audio>
+<div id="error" role="alert" hidden></div>
+<div class="scale"><output hidden id="hover"></output>
+<input type="range" id="seek" min="0" max="1" value="0" step="0.1" aria-label="Позиция в записи" disabled></div>
+<div class="row times"><span id="current">00:00:00</span><span id="end">00:00:00</span></div>
+<div class="controls">
+<button id="back" aria-label="Назад на 10 секунд" disabled>↶ 10</button>
+<button id="go" aria-label="Воспроизвести" disabled><svg><use href="#play"/></svg></button>
+<button id="next" aria-label="Вперёд на 10 секунд" disabled>10 ↷</button>
+</div>
+<section>
+<div class="row"><small id="mode">Кто говорит</small><span id="interval"></span></div>
+<div class="voice"><div id="results"></div><canvas width="360" height="100" aria-label="Амплитуда выбранного фрагмента"></canvas></div>
+<div id="note">Во время прослушивания или после перемотки здесь появится имя актёра.</div>
+<details id="ranking" open hidden>
+  <summary>Рейтинг актёров</summary>
+  <div id="candidates"></div>
+  <p id="legend"></p>
+</details>
+</section>
+</article>
+</main>
+<script src="/vendor/zip/zip-native.min.js"></script>
+<script type="module" src="/main.js?v=10"></script>
+</html>

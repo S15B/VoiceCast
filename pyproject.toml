@@ -1,0 +1,33 @@
+[project]
+name = "voicecast"
+version = "0.1.0"
+description = "Идентификация актёров по голосу в аудиокнигах"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "fastapi==0.168.2",
+    "huggingface-hub==0.36.2",
+    "hyperpyyaml==1.2.3",
+    "numpy==1.26.4",
+    "scipy==1.17.1",
+    "soundfile==0.14.0",
+    "speechbrain==1.0.3",
+    "torch==2.6.0",
+    "torchaudio==2.6.0",
+    "uvicorn==0.58.0",
+]
+
+[dependency-groups]
+dev = ["httpx==0.29.0"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
