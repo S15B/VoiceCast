@@ -1992,6 +1992,228 @@ class AnnotationWebTests(unittest.TestCase):
         self.assertIn("<th>Доступность</th>", missing_text)
         self.assertIn("missing", missing_text)
 
+    def test_manual_link_flow_for_not_found_target(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        self.library.import_cast_credits(self.cast_csv)
+        role = self.library.create_role("староста деревни")
+        credit = next(
+            item
+            for item in self.library.cast_candidates(
+                role_id=role["role_id"], limit=None
+            )
+            if item["actor_name"] == "Анна Петрова"
+        )
+        clip_id = self._resolve("sec-0001-p0003")
+
+        status, _, queue_html = self._request(
+            "GET", "/queue?scope=needs_manual"
+        )
+        self.assertEqual(status, 200)
+        queue_text = queue_html.decode("utf-8")
+        self.assertIn("sec-0001-p0003", queue_text)
+        self.assertIn("needs manual link", queue_text)
+        self.assertNotIn("sec-0001-p0001", queue_text)
+
+        status, _, target_html = self._request("GET", f"/targets/{clip_id}")
+        self.assertEqual(status, 200)
+        target_text = target_html.decode("utf-8")
+        self.assertIn("Ручная привязка и предпрослушивание", target_text)
+        self.assertIn("Начало здесь", target_text)
+        self.assertIn("Конец здесь", target_text)
+        self.assertIn('id="locator-part"', target_text)
+        self.assertIn('id="add-segment"', target_text)
+        self.assertIn('name="segments_source" value="manual"', target_text)
+        self.assertIn("Сохранить ручную привязку", target_text)
+        self.assertIn("part-a.mp3", target_text)
+        self.assertIn("part-b.mp3", target_text)
+
+        status, before = self._json_request("GET", f"/api/targets/{clip_id}")
+        self.assertEqual(status, 200)
+        self.assertFalse(before["queue"]["eligible"])  # type: ignore[index]
+        self.assertTrue(before["queue"]["needs_manual_link"])  # type: ignore[index]
+        self.assertIsNotNone(before["manual_locator"]["suggested_window"])  # type: ignore[index]
+        parts = before["manual_locator"]["parts"]  # type: ignore[index]
+        self.assertEqual(len(parts), 2)
+
+        fields = [
+            ("segment_count", "2"),
+            ("segment_0_source_audio_id", parts[0]["source_audio_id"]),
+            ("segment_0_start_sec", "0.200"),
+            ("segment_0_end_sec", "1.000"),
+            ("segment_1_source_audio_id", parts[1]["source_audio_id"]),
+            ("segment_1_start_sec", "0.100"),
+            ("segment_1_end_sec", "0.600"),
+            ("segments_source", "manual"),
+            ("manual_next", "needs_manual"),
+            ("start_trimmed", "0"),
+            ("end_trimmed", "0"),
+            ("role_id", f"role:{role['role_id']}"),
+            ("actor_id", credit["actor_id"]),
+            ("cast_credit_id", credit["cast_credit_id"]),
+            ("role_evidence", "Подтверждено по ремарке"),
+            ("scene_id", "scene-01"),
+            ("quality_flags", "music"),
+            ("notes", "Ручная привязка после not_found"),
+            ("after", "stay"),
+        ]
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{clip_id}/review",
+            body=urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertTrue(headers["Location"].startswith(f"/targets/{quote(clip_id)}"))
+
+        status, _, reviewed_html = self._request("GET", f"/targets/{clip_id}")
+        self.assertEqual(status, 200)
+        reviewed_text = reviewed_html.decode("utf-8")
+        self.assertIn("manual link", reviewed_text)
+        self.assertIn(
+            'segments_source=<span class="mono">manual</span>',
+            reviewed_text,
+        )
+        self.assertIn("0.200 s – 1.000 s", reviewed_text)
+        self.assertIn("0.100 s – 0.600 s", reviewed_text)
+        self.assertIn("Анна Петрова", reviewed_text)
+        self.assertIn("староста деревни", reviewed_text)
+
+        status, after = self._json_request("GET", f"/api/targets/{clip_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(after["current_proposal"]["status"], "not_found")  # type: ignore[index]
+        self.assertEqual(after["review"]["segments_source"], "manual")  # type: ignore[index]
+        self.assertEqual(len(after["review"]["segments"]), 2)  # type: ignore[index]
+        self.assertEqual(after["review"]["actor_id"], credit["actor_id"])  # type: ignore[index]
+        self.assertTrue(after["queue"]["eligible"])  # type: ignore[index]
+        self.assertTrue(after["queue"]["manual_linked"])  # type: ignore[index]
+
+        status, manifest_rows = self._json_request(
+            "GET", "/api/library/summary"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(manifest_rows["counts"]["manual_linked"], 1)  # type: ignore[index]
+        self.assertEqual(manifest_rows["counts"]["needs_manual"], 0)  # type: ignore[index]
+        self.assertEqual(manifest_rows["counts"]["queue_items"], 4)  # type: ignore[index]
+        self.assertEqual(manifest_rows["counts"]["not_found"], 1)  # type: ignore[index]
+
+        status, _, active_html = self._request("GET", "/queue?scope=active")
+        self.assertEqual(status, 200)
+        self.assertIn("sec-0001-p0003", active_html.decode("utf-8"))
+        self.assertIn("manual link", active_html.decode("utf-8"))
+        status, _, manual_html = self._request("GET", "/queue?scope=manual")
+        self.assertEqual(status, 200)
+        self.assertIn("sec-0001-p0003", manual_html.decode("utf-8"))
+        status, _, needs_html = self._request(
+            "GET", "/queue?scope=needs_manual"
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("sec-0001-p0003", needs_html.decode("utf-8"))
+        status, _, filtered_html = self._request(
+            "GET", "/queue?segments_source=manual"
+        )
+        self.assertEqual(status, 200)
+        filtered_text = filtered_html.decode("utf-8")
+        self.assertIn("sec-0001-p0003", filtered_text)
+        self.assertNotIn("sec-0001-p0001", filtered_text)
+
+        status, plan = self._json_request(
+            "POST", f"/api/targets/{clip_id}/playback-plan", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["role"] for item in plan["segments"]],  # type: ignore[index]
+            ["clip", "clip"],
+        )
+
+    def test_manual_link_validation_and_relink_controls(self) -> None:
+        status, _ = self._api_import()
+        self.assertEqual(status, 200)
+        not_found_clip = self._resolve("sec-0001-p0003")
+        status, detail = self._json_request(
+            "GET", f"/api/targets/{not_found_clip}"
+        )
+        self.assertEqual(status, 200)
+        source_id = detail["manual_locator"]["parts"][0]["source_audio_id"]  # type: ignore[index]
+        invalid_fields = [
+            ("segment_count", "1"),
+            ("segment_0_source_audio_id", source_id),
+            ("segment_0_start_sec", ""),
+            ("segment_0_end_sec", ""),
+            ("segments_source", "manual"),
+            ("after", "stay"),
+        ]
+        status, _, invalid_html = self._request(
+            "POST",
+            f"/targets/{not_found_clip}/review",
+            body=urlencode(invalid_fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 400)
+        invalid_text = invalid_html.decode("utf-8")
+        self.assertIn("Ручная привязка и предпрослушивание", invalid_text)
+        self.assertIn("Начало здесь", invalid_text)
+        self.assertIsNone(self.library.get_clip(not_found_clip)["review"])
+
+        found_clip = self._resolve("sec-0001-p0001")
+        status, _, found_html = self._request("GET", f"/targets/{found_clip}")
+        self.assertEqual(status, 200)
+        self.assertIn("Перепривязать вручную", found_html.decode("utf-8"))
+        status, _, manual_html = self._request(
+            "GET", f"/targets/{found_clip}?manual=1"
+        )
+        self.assertEqual(status, 200)
+        manual_text = manual_html.decode("utf-8")
+        self.assertIn("Ручная привязка и предпрослушивание", manual_text)
+        self.assertIn("Обычный редактор", manual_text)
+
+    def test_manual_save_and_next_advances_to_next_unfound(self) -> None:
+        rows = alignment_rows(self.audio_a, self.audio_b)
+        for row in rows:
+            if row["target_id"] in {"sec-0001-p0001", "sec-0001-p0003"}:
+                row["status"] = "not_found"
+                row["reason"] = "no_reliable_match"
+                row["segments"] = []
+                row["start_trimmed"] = False
+                row["end_trimmed"] = False
+        alignment_path = write_alignment_jsonl(
+            self.tmp / "alignment-two-unfound.jsonl", rows
+        )
+        status, _ = self._api_import(alignment_path=alignment_path)
+        self.assertEqual(status, 200)
+        first_id = self._resolve("sec-0001-p0001")
+        second_id = self._resolve("sec-0001-p0003")
+        status, detail = self._json_request("GET", f"/api/targets/{first_id}")
+        self.assertEqual(status, 200)
+        source_id = detail["manual_locator"]["parts"][0]["source_audio_id"]  # type: ignore[index]
+        fields = [
+            ("segment_count", "1"),
+            ("segment_0_source_audio_id", source_id),
+            ("segment_0_start_sec", "0.100"),
+            ("segment_0_end_sec", "0.800"),
+            ("segments_source", "manual"),
+            ("manual_next", "needs_manual"),
+            ("start_trimmed", "0"),
+            ("end_trimmed", "0"),
+            ("after", "next"),
+        ]
+        status, headers, _ = self._request(
+            "POST",
+            f"/targets/{first_id}/review",
+            body=urlencode(fields).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        location = urlparse(headers["Location"])
+        self.assertEqual(location.path, f"/targets/{second_id}")
+        self.assertEqual(parse_qs(location.query).get("manual"), ["1"])
+        self.assertTrue(
+            self.library.get_clip(first_id)["queue"]["manual_linked"]
+        )
+        self.assertTrue(
+            self.library.get_clip(second_id)["queue"]["needs_manual_link"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

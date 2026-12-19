@@ -242,7 +242,9 @@ class AnnotationLibraryTests(unittest.TestCase):
         self.assertTrue(manifest_path.is_file())
         manifest_rows = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(manifest_rows), 1)
-        self.assertEqual(manifest_rows[0]["schema_version"], 1)
+        self.assertEqual(manifest_rows[0]["schema_version"], 2)
+        self.assertEqual(manifest_rows[0]["segments_source"], "alignment")
+        self.assertEqual(manifest_rows[0]["alignment_status_at_review"], "found")
         self.assertEqual(manifest_rows[0]["proposal_id"], old_basis_id)
         self.assertEqual(manifest_rows[0]["segments"][0]["end_sec"], 5.0)
 
@@ -1823,6 +1825,274 @@ class AnnotationLibraryTests(unittest.TestCase):
         self.assertEqual(saved["actor_id"], actor["actor_id"])
         self.assertEqual(saved["role_id"], role["role_id"])
         self.assertEqual(saved["cast_credit_id"], credit["cast_credit_id"])
+
+    def test_manual_link_on_not_found_with_cross_file_segments_and_labels(self) -> None:
+        self._import()
+        self.library.import_cast_credits(self.cast_csv)
+        role = self.library.create_role("староста деревни")
+        credit = next(
+            item
+            for item in self.library.cast_candidates(
+                role_id=role["role_id"], limit=None
+            )
+            if item["actor_name"] == "Анна Петрова"
+        )
+        clip_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0003"
+        )["clip_id"]
+        before = self.library.get_clip(clip_id)
+        self.assertEqual(before["clip"]["latest_state"], "not_found")
+        self.assertEqual(before["current_proposal"]["status"], "not_found")
+        self.assertFalse(before["queue"]["eligible"])
+        self.assertTrue(before["queue"]["needs_manual_link"])
+        self.assertEqual(
+            before["manual_locator"]["previous"]["target_id"],
+            "sec-0001-p0002-s002",
+        )
+        suggested = before["manual_locator"]["suggested_window"]
+        self.assertIsNotNone(suggested)
+        self.assertEqual(
+            suggested["source_audio_id"],  # type: ignore[index]
+            before["manual_locator"]["previous"]["source_audio_id"],
+        )
+        self.assertAlmostEqual(suggested["start_sec"], 2.2, places=6)  # type: ignore[index]
+
+        with self.assertRaises(AnnotationError):
+            self.library.save_review(clip_id, segments_source="alignment")
+        with self.assertRaises(AnnotationError):
+            self.library.save_review(clip_id, segments_source="manual")
+
+        parts = before["manual_locator"]["parts"]
+        manual_segments = [
+            {
+                "source_audio_id": parts[0]["source_audio_id"],
+                "start_sec": 0.2,
+                "end_sec": 1.0,
+            },
+            {
+                "source_audio_id": parts[1]["source_audio_id"],
+                "start_sec": 0.3,
+                "end_sec": 1.2,
+            },
+        ]
+        saved = self.library.save_review(
+            clip_id,
+            segments=manual_segments,
+            segments_source="manual",
+            role_id=role["role_id"],
+            actor_id=credit["actor_id"],
+            cast_credit_id=credit["cast_credit_id"],
+            scene_id="scene-01",
+            quality_flags=["music"],
+            notes="ручная привязка",
+        )
+        review = saved["review"]
+        self.assertEqual(review["segments_source"], "manual")
+        self.assertEqual(review["segments"], manual_segments)
+        self.assertEqual(
+            review["basis_proposal_id"],
+            before["current_proposal"]["proposal_id"],
+        )
+        self.assertEqual(review["role_id"], role["role_id"])
+        self.assertEqual(review["actor_id"], credit["actor_id"])
+
+        detail = self.library.get_clip(clip_id)
+        self.assertEqual(detail["clip"]["latest_state"], "not_found")
+        self.assertEqual(detail["current_proposal"]["status"], "not_found")
+        self.assertTrue(detail["queue"]["eligible"])
+        self.assertTrue(detail["queue"]["manual_linked"])
+        self.assertFalse(detail["queue"]["needs_manual_link"])
+
+        active = self.library.list_queue(scope="active", limit=None)
+        self.assertIn(clip_id, {item["clip_id"] for item in active["items"]})
+        self.assertEqual(
+            self.library.list_queue(scope="needs_manual", limit=None)["total"], 0
+        )
+        manual_items = self.library.list_queue(scope="manual", limit=None)["items"]
+        self.assertEqual([item["target_id"] for item in manual_items], ["sec-0001-p0003"])
+        self.assertEqual(
+            [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="active", segments_source="manual", limit=None
+                )["items"]
+            ],
+            ["sec-0001-p0003"],
+        )
+        self.assertEqual(
+            self.library.list_queue(
+                scope="active", segments_source="alignment", limit=None
+            )["total"],
+            3,
+        )
+
+        summary = self.library.summary()
+        self.assertEqual(summary["counts"]["queue_items"], 4)
+        self.assertEqual(summary["counts"]["manual_linked"], 1)
+        self.assertEqual(summary["counts"]["needs_manual"], 0)
+        self.assertEqual(summary["counts"]["not_found"], 1)
+
+        manifest_rows = [
+            json.loads(line)
+            for line in Path(saved["manifest_files"][0])
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ]
+        manifest = manifest_rows[0]
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["segments_source"], "manual")
+        self.assertEqual(manifest["proposal_id"], review["basis_proposal_id"])
+        self.assertEqual(manifest["alignment_status_at_review"], "not_found")
+        self.assertEqual(manifest["alignment_reason_at_review"], "no_reliable_match")
+        self.assertEqual(manifest["current_alignment_status"], "not_found")
+        self.assertEqual(manifest["segments"], manual_segments)
+
+        reopened = AnnotationLibrary(self.workspace, self.manifests)
+        reopened_detail = reopened.get_clip(clip_id)
+        self.assertEqual(reopened_detail["review"]["segments"], manual_segments)
+        self.assertEqual(reopened_detail["review"]["segments_source"], "manual")
+        self.assertEqual(
+            reopened_detail["review"]["actor_id"], credit["actor_id"]
+        )
+
+        plan = reopened.build_playback_plan(clip_id)
+        self.assertEqual(
+            [item["role"] for item in plan["segments"]],
+            ["clip", "clip"],
+        )
+
+    def test_manual_link_survives_alignment_rerun_and_can_switch_to_proposal(self) -> None:
+        self._import()
+        clip_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0003"
+        )["clip_id"]
+        detail = self.library.get_clip(clip_id)
+        source_id = detail["manual_locator"]["parts"][0]["source_audio_id"]
+        manual_segment = {
+            "source_audio_id": source_id,
+            "start_sec": 0.4,
+            "end_sec": 1.4,
+        }
+        saved = self.library.save_review(
+            clip_id,
+            segments=[manual_segment],
+            segments_source="manual",
+            notes="manual",
+        )
+        old_basis_id = saved["review"]["basis_proposal_id"]
+
+        found_alignment = self._alignment_with_paragraph_p0003_found(
+            self.tmp / "align-p0003-found.jsonl"
+        )
+        result = self._import(alignment_path=found_alignment)
+        self.assertEqual(result["changed_reviewed_proposals"], 1)
+        detail = self.library.get_clip(clip_id)
+        self.assertEqual(detail["clip"]["latest_state"], "found")
+        self.assertEqual(detail["current_proposal"]["status"], "found")
+        self.assertTrue(detail["proposal_changed"])
+        self.assertEqual(detail["review"]["segments"], [manual_segment])
+        self.assertEqual(detail["review"]["segments_source"], "manual")
+        self.assertEqual(detail["review"]["basis_proposal_id"], old_basis_id)
+
+        labeled = self.library.save_review(clip_id, notes="labels updated")
+        self.assertEqual(labeled["review"]["segments"], [manual_segment])
+        self.assertEqual(labeled["review"]["segments_source"], "manual")
+        self.assertEqual(labeled["review"]["basis_proposal_id"], old_basis_id)
+
+        switched = self.library.save_review(
+            clip_id,
+            segments=detail["current_proposal"]["segments"],
+            segments_source="alignment",
+        )
+        self.assertEqual(switched["review"]["segments_source"], "alignment")
+        self.assertEqual(
+            switched["review"]["basis_proposal_id"],
+            detail["current_proposal"]["proposal_id"],
+        )
+        self.assertFalse(switched["proposal_changed"])
+
+    def test_next_needs_manual_link_follows_reading_order(self) -> None:
+        rows = alignment_rows(self.audio_a, self.audio_b)
+        for row in rows:
+            if row["target_id"] in {"sec-0001-p0001", "sec-0001-p0003"}:
+                row.update(
+                    {
+                        "status": "not_found",
+                        "reason": "no_reliable_match",
+                        "segments": [],
+                        "start_trimmed": False,
+                        "end_trimmed": False,
+                    }
+                )
+                row.pop("reason", None)
+                row["reason"] = "no_reliable_match"
+        alignment_path = write_alignment_jsonl(
+            self.tmp / "align-two-missing.jsonl", rows
+        )
+        self._import(alignment_path=alignment_path)
+        first_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0001"
+        )["clip_id"]
+        second_id = self.library.resolve_target(
+            volume_id="vol-1", target_id="sec-0001-p0003"
+        )["clip_id"]
+        self.assertEqual(
+            [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="needs_manual", limit=None
+                )["items"]
+            ],
+            ["sec-0001-p0001", "sec-0001-p0003"],
+        )
+        self.assertEqual(
+            self.library.next_needs_manual_clip_id(first_id), second_id
+        )
+        detail = self.library.get_clip(first_id)
+        self.library.save_review(
+            first_id,
+            segments=[
+                {
+                    "source_audio_id": detail["manual_locator"]["parts"][0][
+                        "source_audio_id"
+                    ],
+                    "start_sec": 0.1,
+                    "end_sec": 0.9,
+                }
+            ],
+            segments_source="manual",
+        )
+        self.assertEqual(
+            [
+                item["target_id"]
+                for item in self.library.list_queue(
+                    scope="needs_manual", limit=None
+                )["items"]
+            ],
+            ["sec-0001-p0003"],
+        )
+
+    def test_existing_database_without_segments_source_is_migrated(self) -> None:
+        from actor_voice_id.annotation.schema import SCHEMA_SQL, connect
+
+        db_path = self.workspace / "library.sqlite3"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        old_schema = SCHEMA_SQL.replace(
+            "    segments_source TEXT NOT NULL DEFAULT 'alignment'\n"
+            "        CHECK (segments_source IN ('alignment', 'manual')),\n",
+            "",
+        )
+        self.assertNotEqual(old_schema, SCHEMA_SQL)
+        connection = connect(db_path)
+        connection.executescript(old_schema)
+        connection.close()
+
+        AnnotationLibrary(self.workspace, self.manifests)
+        with sqlite3.connect(db_path) as migrated:
+            columns = {
+                row[1] for row in migrated.execute("PRAGMA table_info(reviews)")
+            }
+        self.assertIn("segments_source", columns)
 
     def test_invalid_alignment_target_raises_import_error(self) -> None:
         invalid = write_alignment_jsonl(

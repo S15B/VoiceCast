@@ -289,6 +289,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     review_status TEXT NOT NULL DEFAULT 'reviewed',
     basis_proposal_id TEXT NOT NULL,
     basis_proposal_hash TEXT NOT NULL,
+    segments_source TEXT NOT NULL DEFAULT 'alignment'
+        CHECK (segments_source IN ('alignment', 'manual')),
     segments_json TEXT NOT NULL,
     start_trimmed INTEGER,
     end_trimmed INTEGER,
@@ -532,6 +534,12 @@ def initialize(db_path: str | Path) -> dict[str, str]:
             connection.execute("ALTER TABLE reviews ADD COLUMN start_trimmed INTEGER")
         if "end_trimmed" not in review_columns:
             connection.execute("ALTER TABLE reviews ADD COLUMN end_trimmed INTEGER")
+        if "segments_source" not in review_columns:
+            connection.execute(
+                "ALTER TABLE reviews ADD COLUMN segments_source TEXT NOT NULL "
+                "DEFAULT 'alignment' "
+                "CHECK (segments_source IN ('alignment', 'manual'))"
+            )
         connection.execute(
             """
             UPDATE reviews SET

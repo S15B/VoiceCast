@@ -13,7 +13,8 @@ from typing import Any, Iterable
 
 
 ANNOTATION_SCHEMA_ID = "speech-processing.annotation-library.v1"
-REVIEW_MANIFEST_SCHEMA_VERSION = 1
+REVIEW_MANIFEST_SCHEMA_VERSION = 2
+REVIEW_SEGMENT_SOURCES = ("alignment", "manual")
 SOURCE_CATALOG_SCHEMA_VERSION = 1
 PREPARATION_RUN_SCHEMA_VERSION = 1
 MAX_COLLECTION_VOLUMES = 6
@@ -269,6 +270,18 @@ def review_manifest_record(
         "section_id": clip.get("section_id"),
         "section_ordinal": clip.get("section_ordinal"),
         "proposal_id": review["basis_proposal_id"],
+        "segments_source": review.get("segments_source") or "alignment",
+        "alignment_status_at_review": (
+            clip.get("basis_proposal_status")
+            or review.get("basis_alignment_status")
+            or clip.get("latest_state")
+        ),
+        "alignment_reason_at_review": (
+            clip.get("basis_proposal_reason")
+            if clip.get("basis_proposal_reason") is not None
+            else review.get("basis_alignment_reason")
+        ),
+        "current_alignment_status": clip.get("latest_state"),
         "segments": review["segments"],
         "start_trimmed": bool(review.get("start_trimmed", False)),
         "end_trimmed": bool(review.get("end_trimmed", False)),

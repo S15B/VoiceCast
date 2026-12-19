@@ -29,6 +29,7 @@ from .models import (
     AnnotationError,
     AnnotationImportError,
     AnnotationNotFoundError,
+    REVIEW_SEGMENT_SOURCES,
     canonical_json,
     sha256_text,
     utc_now,
@@ -318,6 +319,10 @@ mark { background: #ffe28a; color: inherit; padding: 0.02em 0.1em; border-radius
 .queue-filters .picker-hint { font-size: 0.69rem; line-height: 1.22; margin: 0; }
 .queue-search-field .picker-hint { min-height: 0.8rem; }
 #review-player { width: 100%; margin-top: 0.6rem; }
+#locator-player { width: 100%; margin-top: 0.6rem; }
+#manual-locator { border: 1px solid var(--line); background: #fbfaf6; }
+.segment-editor-row.active { background: #eef6f3; }
+.manual-segment-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.55rem 0; }
 .playback-plan { margin: 0.6rem 0 0; padding-left: 1.2rem; }
 .playback-plan li { margin: 0.2rem 0; }
 .review-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 1rem; align-items: start; margin-top: 0.85rem; }
@@ -592,6 +597,8 @@ def _render_library(library: AnnotationLibrary, notice: str | None = None) -> by
   <div class="stat"><div class="value">{_esc(counts['queue_items'])}</div><div class="label">В активной очереди</div></div>
   <div class="stat"><div class="value">{_esc(counts['active_reviewed'])}</div><div class="label">Проверено в очереди</div></div>
   <div class="stat"><div class="value">{_esc(counts['not_found'])}</div><div class="label">Not found в текущей версии</div></div>
+  <div class="stat"><div class="value">{_esc(counts.get('manual_linked', 0))}</div><div class="label">Ручных привязок</div></div>
+  <div class="stat"><div class="value">{_esc(counts.get('needs_manual', 0))}</div><div class="label">Ждут ручной привязки</div></div>
   <div class="stat"><div class="value">{_esc(counts['trimmed'])}</div><div class="label">С обрезанным краем</div></div>
   <div class="stat"><div class="value">{_esc(counts['cross_file'])}</div><div class="label">Через стык файлов</div></div>
   <div class="stat"><div class="value">{_esc(counts['proposal_changed'])}</div><div class="label">Изменённых предложений</div></div>
@@ -1627,15 +1634,32 @@ def _render_preparation_run(
     return _page("Подготовка", body, notice=notice)
 
 
-def _segment_summary(item: dict[str, Any]) -> str:
-    if not item["segments"]:
+def _segment_summary(
+    item: dict[str, Any],
+    source_names: dict[str, str] | None = None,
+) -> str:
+    segments = item.get("effective_segments") or item.get("segments") or []
+    if not segments:
         if item["proposal_status"] == "not_found":
-            return f"not_found: {item.get('proposal_reason') or 'unspecified'}"
+            reason = f"not_found: {item.get('proposal_reason') or 'unspecified'}"
+            return (
+                f"{reason} · требует ручной привязки"
+                if item.get("needs_manual_link")
+                else reason
+            )
+        if item.get("needs_manual_link"):
+            return "требует ручной привязки"
         return "нет интервалов"
     names = item.get("audio_files") or []
     parts = []
-    for index, segment in enumerate(item["segments"]):
-        name = Path(names[index]).name if index < len(names) and names[index] else segment["source_audio_id"]
+    for index, segment in enumerate(segments):
+        source_id = str(segment.get("source_audio_id") or "")
+        name = (
+            Path(names[index]).name
+            if index < len(names) and names[index]
+            else (source_names or {}).get(source_id)
+            or source_id
+        )
         name = _middle_ellipsis_filename(name)
         parts.append(
             f"{name}: {_format_seconds(segment['start_sec'])}–{_format_seconds(segment['end_sec'])}"
@@ -1643,7 +1667,16 @@ def _segment_summary(item: dict[str, Any]) -> str:
     return "<br>".join(_esc(part) for part in parts)
 
 
-_QUEUE_SCOPES = ("active", "skipped", "retained", "changed", "reviewed", "all")
+_QUEUE_SCOPES = (
+    "active",
+    "needs_manual",
+    "manual",
+    "skipped",
+    "retained",
+    "changed",
+    "reviewed",
+    "all",
+)
 _QUEUE_FILTER_KEYS = (
     "volume_id",
     "story_id",
@@ -1656,6 +1689,7 @@ _QUEUE_FILTER_KEYS = (
     "review_state",
     "label_completeness",
     "quality_flag",
+    "segments_source",
     "start_trimmed",
     "end_trimmed",
     "cross_file",
@@ -1774,6 +1808,11 @@ def _parse_queue_state(
         errors.append("Статус проверки должен быть «проверенные» или «непроверенные».")
         review_state = ""
 
+    segments_source = str(query.get("segments_source") or "").strip()
+    if segments_source and segments_source not in REVIEW_SEGMENT_SOURCES:
+        errors.append("Источник интервалов должен быть «выравнивание» или «вручную».")
+        segments_source = ""
+
     start_trimmed, start_ok = _parse_tristate_filter(query.get("start_trimmed"))
     if not start_ok:
         errors.append("Фильтр обрезки начала должен быть «любое», «обрезано» или «не обрезано».")
@@ -1798,6 +1837,7 @@ def _parse_queue_state(
             review_state=review_state or None,
             label_completeness=completeness or None,
             quality_flag=query.get("quality_flag"),
+            segments_source=segments_source or None,
             start_trimmed=start_trimmed,
             end_trimmed=end_trimmed,
             cross_file=cross_file,
@@ -2232,6 +2272,10 @@ def _render_advanced_queue_filters(
         ("reviewed", "Проверенные"),
         ("unreviewed", "Непроверенные"),
     ]
+    segments_source_options = [
+        ("alignment", "Из выравнивания"),
+        ("manual", "Вручную"),
+    ]
     trim_options = [("1", "Обрезано"), ("0", "Не обрезано")]
     cross_options = [("1", "Да, более одного файла"), ("0", "Нет, один файл")]
 
@@ -2299,6 +2343,10 @@ def _render_advanced_queue_filters(
         <label for="queue-label-completeness">Полнота меток</label>
         {_render_queue_select('label_completeness', filters.label_completeness or '', completeness_options, placeholder='Любая полнота', input_id='queue-label-completeness')}
       </div>
+      <div class="field">
+        <label for="queue-segments-source">Источник интервалов</label>
+        {_render_queue_select('segments_source', filters.segments_source or '', segments_source_options, placeholder='Любой источник', input_id='queue-segments-source')}
+      </div>
       <p class="picker-hint">«Нет актёра/роли» и «обе отсутствуют» включают непроверенные клипы.</p>
     </fieldset>
     <fieldset class="filter-group">
@@ -2364,6 +2412,10 @@ def _render_queue(
         return f'<a class="button secondary{active}" href="/queue?{urlencode(params)}">{_esc(label)}</a>'
 
     rows_html = []
+    source_names = {
+        str(source["source_audio_id"]): str(source.get("file_name") or source.get("reference_path") or source["source_audio_id"])
+        for source in filter_options.get("audio_sources") or []
+    }
     target_link_params = state.query_params(
         include_scope=True,
         include_limit=True,
@@ -2376,6 +2428,10 @@ def _render_queue(
             badges.append(_badge("unreviewed", "neutral"))
         if item["proposal_changed"]:
             badges.append(_badge("proposal changed", "warn"))
+        if item.get("manual_linked"):
+            badges.append(_badge("manual link", "info"))
+        elif item.get("needs_manual_link"):
+            badges.append(_badge("needs manual link", "bad"))
         if item.get("skipped"):
             badges.append(_badge("skipped", "warn"))
         if not item["queue_eligible"] and not item.get("skipped"):
@@ -2399,7 +2455,7 @@ def _render_queue(
             f"<td><span class=\"mono\">{_esc(item['volume_id'])}</span>"
             f"<div>{_esc(item['section_title'] or item['section_id'])}</div>"
             f"<div class=\"muted\">{_esc(item['recording_id'])}</div></td>"
-            f"<td>{_segment_summary(item)}</td>"
+            f"<td>{_segment_summary(item, source_names)}</td>"
             f"<td><a href=\"{target_href}\">Открыть</a></td>"
             "</tr>"
         )
@@ -2483,6 +2539,8 @@ def _render_queue(
         applied_filters.append(f"запись {state.filters.recording_id}")
     if state.filters.source_audio_id:
         applied_filters.append(f"файл {state.filters.source_audio_id}")
+    if state.filters.segments_source:
+        applied_filters.append(f"источник интервалов {state.filters.segments_source}")
     applied_suffix = (
         " · дополнительные фильтры: " + ", ".join(applied_filters)
         if applied_filters
@@ -2501,8 +2559,10 @@ def _render_queue(
   <div class="stat"><div class="value">{_esc(queue_data['reviewed_total'])}</div><div class="label">Проверено</div></div>
   <div class="stat"><div class="value">{_esc(queue_data['unreviewed_total'])}</div><div class="label">Осталось</div></div>
   <div class="stat"><div class="value">{_esc(queue_data['skipped_total'])}</div><div class="label">Пропущено</div></div>
+  <div class="stat"><div class="value">{_esc(queue_data.get('manual_total', 0))}</div><div class="label">Ручных привязок</div></div>
+  <div class="stat"><div class="value">{_esc(queue_data.get('needs_manual_total', 0))}</div><div class="label">Ждут ручной привязки</div></div>
 </div>
-<p class="pager">{''.join(scope_link(label, key) for label, key in [('Активная', 'active'), ('Пропущенные', 'skipped'), ('Сохранённые / not found', 'retained'), ('Изменённые предложения', 'changed'), ('Проверенные', 'reviewed'), ('Все', 'all')])}</p>
+<p class="pager">{''.join(scope_link(label, key) for label, key in [('Активная', 'active'), ('Требуют ручной привязки', 'needs_manual'), ('Ручные привязки', 'manual'), ('Пропущенные', 'skipped'), ('Сохранённые / not found', 'retained'), ('Изменённые предложения', 'changed'), ('Проверенные', 'reviewed'), ('Все', 'all')])}</p>
 {table_html}
 <div class="pager">{''.join(pager_parts)}</div>
 """
@@ -2876,12 +2936,15 @@ def _render_boundary_editor(
     detail: dict[str, Any],
     segments: list[dict[str, Any]],
     *,
+    manual_mode: bool = False,
     start_trimmed: bool = False,
     end_trimmed: bool = False,
     has_error: bool = False,
     view_target_kind: str | None = None,
     queue_state: _QueueViewState | None = None,
     can_skip: bool = True,
+    manual_url: str | None = None,
+    normal_editor_url: str | None = None,
 ) -> str:
     clip_id = detail["clip"]["clip_id"]
     if queue_state is None:
@@ -2902,22 +2965,48 @@ def _render_boundary_editor(
     cast_links_json = _json_for_script(
         list((detail.get("label_options") or {}).get("cast_links") or [])
     )
+    manual_locator = detail.get("manual_locator") or {}
+    parts = [
+        dict(part)
+        for part in manual_locator.get("parts") or []
+        if isinstance(part, dict) and part.get("source_audio_id")
+    ]
+    parts_by_id = {
+        str(part["source_audio_id"]): part for part in parts
+    }
+    manual_parts_json = _json_for_script(parts)
+    manual_mode_json = _json_for_script(bool(manual_mode))
+    parts_by_id_json = _json_for_script(
+        {
+            source_id: {
+                "file_name": part.get("file_name"),
+                "duration_seconds": part.get("duration_seconds"),
+                "availability": part.get("availability"),
+            }
+            for source_id, part in parts_by_id.items()
+        }
+    )
     show_availability = any(
         str(
-            lookup.get(str(segment.get("source_audio_id") or ""), {}).get(
-                "availability"
-            )
+            (
+                parts_by_id.get(str(segment.get("source_audio_id") or ""))
+                or lookup.get(str(segment.get("source_audio_id") or ""), {})
+            ).get("availability")
             or "—"
         )
         != "available"
-        for segment in segments
+        for segment in (
+            segments
+            if segments
+            else (parts if manual_mode else [])
+        )
         if isinstance(segment, dict)
     )
     rows: list[str] = []
     for index, segment in enumerate(segments):
         segment = segment if isinstance(segment, dict) else {}
         source_id = str(segment.get("source_audio_id") or "")
-        info = lookup.get(source_id, {})
+        info = parts_by_id.get(source_id) or lookup.get(source_id, {})
         file_name = (
             info.get("file_name")
             or Path(str(info.get("audio_file") or "")).name
@@ -2934,34 +3023,111 @@ def _render_boundary_editor(
         start_value = _format_edit_value(segment.get("start_sec"))
         end_value = _format_edit_value(segment.get("end_sec"))
         availability_cell = (
-            f'<td>{_esc(info.get("availability") or "—")}</td>'
+            f'<td class="segment-availability">{_esc(info.get("availability") or "—")}</td>'
             if show_availability
             else ""
         )
+        if manual_mode:
+            option_values = []
+            seen_ids: set[str] = set()
+            for part in parts:
+                part_id = str(part["source_audio_id"])
+                seen_ids.add(part_id)
+                part_name = str(part.get("file_name") or part_id)
+                part_duration = part.get("duration_seconds")
+                availability = str(part.get("availability") or "—")
+                suffix = f" · {_format_seconds(part_duration)}"
+                if availability != "available":
+                    suffix += f" · {availability}"
+                selected_attr = " selected" if part_id == source_id else ""
+                option_values.append(
+                    f'<option value="{_esc(part_id)}"{selected_attr}>'
+                    f'{_esc(part_name + suffix)}</option>'
+                )
+            if source_id and source_id not in seen_ids:
+                option_values.append(
+                    f'<option value="{_esc(source_id)}" selected>{_esc(source_id)}</option>'
+                )
+            source_control = (
+                f'<select name="segment_{index}_source_audio_id" data-field="source">'
+                + "".join(option_values)
+                + "</select>"
+            )
+            source_cell = (
+                f"{source_control}"
+                f'<div class="source-meta mono" title="{_esc(source_id)}">{_esc(source_id)}</div>'
+            )
+            action_cell = (
+                '<td><button type="button" class="secondary" data-remove-segment>'
+                "Удалить</button></td>"
+            )
+            duration_data = (
+                f"{float(duration):.6f}"
+                if isinstance(duration, (int, float))
+                and math.isfinite(float(duration))
+                else ""
+            )
+            row_attrs = (
+                f' data-source-audio-id="{_esc(source_id)}"'
+                f' data-duration="{_esc(duration_data)}"'
+            )
+            source_input = ""
+        else:
+            source_cell = (
+                f'<span class="mono filename" title="{_esc(file_name)}">'
+                f"{_esc(display_file_name)}</span>"
+                f'<div class="source-meta mono" title="{_esc(source_id)}">'
+                f"{_esc(source_id)}</div>"
+            )
+            action_cell = ""
+            row_attrs = f' data-source-audio-id="{_esc(source_id)}"'
+            source_input = (
+                f'<input type="hidden" name="segment_{index}_source_audio_id" '
+                f'value="{_esc(source_id)}">'
+            )
         rows.append(
-            f'<tr class="segment-editor-row" data-source-audio-id="{_esc(source_id)}">'
-            f'<td>{index + 1}</td>'
-            f'<td><span class="mono filename" title="{_esc(file_name)}">{_esc(display_file_name)}</span>'
-            f'<div class="source-meta mono" title="{_esc(source_id)}">{_esc(source_id)}</div></td>'
-            f'<td class="mono">{_format_seconds(duration)}</td>'
-            f'<td><input type="hidden" name="segment_{index}_source_audio_id" value="{_esc(source_id)}">'
+            f'<tr class="segment-editor-row"{row_attrs}>'
+            f'<td class="segment-index">{index + 1}</td>'
+            f"<td>{source_cell}</td>"
+            f'<td class="mono segment-duration">{_format_seconds(duration)}</td>'
+            f"<td>{source_input}"
             f'<input type="number" name="segment_{index}_start_sec" data-field="start" '
             f'step="any" min="0"{duration_attr} required value="{_esc(start_value)}"></td>'
             f'<td><input type="number" name="segment_{index}_end_sec" data-field="end" '
             f'step="any" min="0"{duration_attr} required value="{_esc(end_value)}"></td>'
             f"{availability_cell}"
+            f"{action_cell}"
             "</tr>"
         )
     availability_header = "<th>Доступность</th>" if show_availability else ""
-    table_html = (
-        '<table class="segments segment-editor"><thead><tr><th>#</th><th>Источник</th>'
-        f"<th>Длительность</th><th>Начало, с</th><th>Конец, с</th>{availability_header}"
-        "</tr></thead><tbody>"
-        + "".join(rows)
-        + "</tbody></table>"
-        if rows
-        else '<p class="warning">В редакторе нет сегментов.</p>'
-    )
+    action_header = "<th>Действие</th>" if manual_mode else ""
+    if manual_mode:
+        table_html = (
+            '<table class="segments segment-editor"><thead><tr><th>#</th><th>Источник</th>'
+            f"<th>Длительность</th><th>Начало, с</th><th>Конец, с</th>{availability_header}{action_header}"
+            '</tr></thead><tbody id="segment-editor-body">'
+            + "".join(rows)
+            + "</tbody></table>"
+            '<div class="manual-segment-actions">'
+            '<button type="button" class="secondary" id="add-segment">Добавить сегмент</button>'
+            '<span class="muted" id="manual-segments-status">'
+            + (
+                "Выберите строку и отметьте начало и конец в локаторе."
+                if rows
+                else "Сегменты ещё не заданы. Добавьте интервал."
+            )
+            + "</span></div>"
+        )
+    else:
+        table_html = (
+            '<table class="segments segment-editor"><thead><tr><th>#</th><th>Источник</th>'
+            f"<th>Длительность</th><th>Начало, с</th><th>Конец, с</th>{availability_header}"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+            if rows
+            else '<p class="warning">В редакторе нет сегментов.</p>'
+        )
     target_base = f"/api/targets/{quote(clip_id)}"
     clip_url = f"{target_base}/playback.wav?{urlencode({'mode': 'clip'})}"
     context_params = {
@@ -2995,7 +3161,15 @@ document.addEventListener('DOMContentLoaded', () => {{
   const statusEl = document.getElementById('playback-status');
   const planEl = document.getElementById('playback-plan');
   const contextInput = document.getElementById('context-seconds');
-  const rows = Array.from(document.querySelectorAll('.segment-editor-row'));
+  const getRows = () => Array.from(document.querySelectorAll('.segment-editor-row'));
+  const manualMode = {manual_mode_json};
+  const manualParts = {manual_parts_json};
+  const manualPartsById = {parts_by_id_json};
+  const showAvailabilityColumn = {_json_for_script(bool(show_availability))};
+  const segmentBody = document.getElementById('segment-editor-body');
+  const segmentCountInput = document.getElementById('segment-count');
+  let activeManualRow = null;
+  let locatorWindow = null;
   const SCROLL_KEY = 'annotation-review-scroll';
   const castRoleOptions = {role_options_json};
   const castActorOptions = {actor_options_json};
@@ -3066,16 +3240,146 @@ document.addEventListener('DOMContentLoaded', () => {{
   }});
 
   function collectSegments() {{
-    return rows.map((row) => {{
+    return getRows().map((row) => {{
+      const sourceSelect = row.querySelector('[data-field="source"]');
       const startInput = row.querySelector('[data-field="start"]');
       const endInput = row.querySelector('[data-field="end"]');
       const parseValue = (input) => input.value.trim() === '' ? null : Number(input.value);
       return {{
-        source_audio_id: row.dataset.sourceAudioId || '',
+        source_audio_id: sourceSelect ? sourceSelect.value : (row.dataset.sourceAudioId || ''),
         start_sec: parseValue(startInput),
         end_sec: parseValue(endInput)
       }};
     }});
+  }}
+
+  function manualPartDuration(sourceId) {{
+    const part = manualPartsById[sourceId || ''];
+    const value = part ? Number(part.duration_seconds) : NaN;
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }}
+
+  function updateManualRowSource(row, sourceId) {{
+    if (!row) return;
+    row.dataset.sourceAudioId = sourceId || '';
+    const info = manualPartsById[sourceId || ''] || {{}};
+    const duration = manualPartDuration(sourceId);
+    row.dataset.duration = duration > 0 ? duration.toFixed(6) : '';
+    const durationCell = row.querySelector('.segment-duration');
+    if (durationCell) {{
+      durationCell.textContent = duration > 0 ? `${{duration.toFixed(3)}} s` : '?';
+    }}
+    const sourceMeta = row.querySelector('.source-meta');
+    if (sourceMeta) sourceMeta.textContent = sourceId || '—';
+    const availabilityCell = row.querySelector('.segment-availability');
+    if (availabilityCell) availabilityCell.textContent = info.availability || '—';
+    for (const input of row.querySelectorAll('[data-field="start"], [data-field="end"]')) {{
+      if (duration > 0) input.max = duration.toFixed(6);
+      else input.removeAttribute('max');
+    }}
+  }}
+
+  function setActiveManualRow(row) {{
+    activeManualRow = row || null;
+    for (const candidate of getRows()) {{
+      candidate.classList.toggle('active', candidate === activeManualRow);
+    }}
+  }}
+
+  function createManualRow(segment = {{}}) {{
+    const row = document.createElement('tr');
+    row.className = 'segment-editor-row';
+    const indexCell = document.createElement('td');
+    indexCell.className = 'segment-index';
+    indexCell.textContent = String(getRows().length + 1);
+    row.appendChild(indexCell);
+
+    const sourceCell = document.createElement('td');
+    const select = document.createElement('select');
+    select.dataset.field = 'source';
+    for (const part of manualParts) {{
+      const option = document.createElement('option');
+      option.value = part.source_audio_id || '';
+      let label = part.file_name || option.value;
+      const duration = Number(part.duration_seconds);
+      if (Number.isFinite(duration) && duration > 0) label += ` · ${{duration.toFixed(3)}} s`;
+      if (part.availability && part.availability !== 'available') label += ` · ${{part.availability}}`;
+      option.textContent = label;
+      select.appendChild(option);
+    }}
+    const selectedId = segment.source_audio_id
+      || (manualParts[0] ? manualParts[0].source_audio_id : '');
+    if (selectedId) select.value = selectedId;
+    sourceCell.appendChild(select);
+    const sourceMeta = document.createElement('div');
+    sourceMeta.className = 'source-meta mono';
+    sourceCell.appendChild(sourceMeta);
+    row.appendChild(sourceCell);
+
+    const durationCell = document.createElement('td');
+    durationCell.className = 'mono segment-duration';
+    row.appendChild(durationCell);
+
+    for (const field of ['start', 'end']) {{
+      const cell = document.createElement('td');
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.step = 'any';
+      input.min = '0';
+      input.required = true;
+      input.dataset.field = field;
+      const initial = field === 'start' ? segment.start_sec : segment.end_sec;
+      input.value = initial === null || initial === undefined ? '' : Number(initial).toFixed(3);
+      cell.appendChild(input);
+      row.appendChild(cell);
+    }}
+
+    if (showAvailabilityColumn) {{
+      const availabilityCell = document.createElement('td');
+      availabilityCell.className = 'segment-availability';
+      row.appendChild(availabilityCell);
+    }}
+
+    const actionCell = document.createElement('td');
+    const removeButton = document.createElement('button');
+    removeButton.type = 'button';
+    removeButton.className = 'secondary';
+    removeButton.dataset.removeSegment = '1';
+    removeButton.textContent = 'Удалить';
+    actionCell.appendChild(removeButton);
+    row.appendChild(actionCell);
+
+    updateManualRowSource(row, select.value || selectedId || '');
+    return row;
+  }}
+
+  function reindexManualRows() {{
+    const allRows = getRows();
+    allRows.forEach((row, index) => {{
+      const sourceSelect = row.querySelector('[data-field="source"]');
+      if (sourceSelect) sourceSelect.name = `segment_${{index}}_source_audio_id`;
+      const startInput = row.querySelector('[data-field="start"]');
+      if (startInput) startInput.name = `segment_${{index}}_start_sec`;
+      const endInput = row.querySelector('[data-field="end"]');
+      if (endInput) endInput.name = `segment_${{index}}_end_sec`;
+      const indexCell = row.querySelector('.segment-index');
+      if (indexCell) indexCell.textContent = String(index + 1);
+    }});
+    if (segmentCountInput) segmentCountInput.value = String(allRows.length);
+  }}
+
+  function ensureManualRow() {{
+    if (activeManualRow && document.body.contains(activeManualRow)) return activeManualRow;
+    const existing = getRows()[0];
+    if (existing) {{
+      setActiveManualRow(existing);
+      return existing;
+    }}
+    const row = createManualRow({{}});
+    if (segmentBody) segmentBody.appendChild(row);
+    reindexManualRows();
+    setActiveManualRow(row);
+    return row;
   }}
 
   function renderPlan(plan) {{
@@ -3144,6 +3448,155 @@ document.addEventListener('DOMContentLoaded', () => {{
   player.addEventListener('error', () => {{
     statusEl.textContent = 'Не удалось воспроизвести подготовленный WAV.';
   }});
+
+  if (manualMode && segmentBody) {{
+    const firstRow = getRows()[0];
+    if (firstRow) setActiveManualRow(firstRow);
+    segmentBody.addEventListener('focusin', (event) => {{
+      const row = event.target.closest('.segment-editor-row');
+      if (row) setActiveManualRow(row);
+    }});
+    segmentBody.addEventListener('change', (event) => {{
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.dataset.field !== 'source') return;
+      const row = target.closest('.segment-editor-row');
+      if (!row) return;
+      updateManualRowSource(row, target.value || '');
+      setActiveManualRow(row);
+    }});
+    segmentBody.addEventListener('click', (event) => {{
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      const removeButton = target.closest('[data-remove-segment]');
+      if (!removeButton) return;
+      const row = removeButton.closest('.segment-editor-row');
+      if (row) row.remove();
+      if (getRows().length === 0) {{
+        const replacement = createManualRow({{}});
+        segmentBody.appendChild(replacement);
+        setActiveManualRow(replacement);
+      }}
+      reindexManualRows();
+    }});
+    const addSegmentButton = document.getElementById('add-segment');
+    if (addSegmentButton) {{
+      addSegmentButton.addEventListener('click', () => {{
+        const locatorPartEl = document.getElementById('locator-part');
+        const currentRows = getRows();
+        const lastRow = currentRows[currentRows.length - 1] || null;
+        const defaultSource = (locatorPartEl && locatorPartEl.value)
+          || (lastRow ? lastRow.dataset.sourceAudioId : '')
+          || (manualParts[0] ? manualParts[0].source_audio_id : '');
+        const row = createManualRow({{source_audio_id: defaultSource}});
+        segmentBody.appendChild(row);
+        reindexManualRows();
+        setActiveManualRow(row);
+      }});
+    }}
+  }}
+
+  const locatorPart = document.getElementById('locator-part');
+  const locatorStart = document.getElementById('locator-start');
+  const locatorDuration = document.getElementById('locator-duration');
+  const locatorPlayer = document.getElementById('locator-player');
+  const locatorStatus = document.getElementById('locator-status');
+  const playLocatorButton = document.getElementById('play-locator');
+  const markStartButton = document.getElementById('mark-start');
+  const markEndButton = document.getElementById('mark-end');
+
+  function clampLocatorStart() {{
+    if (!locatorPart || !locatorStart) return;
+    const duration = manualPartDuration(locatorPart.value);
+    const value = Number(locatorStart.value);
+    if (duration > 0) {{
+      locatorStart.max = Math.max(0, duration - 0.05).toFixed(6);
+      if (Number.isFinite(value)) {{
+        locatorStart.value = Math.max(0, Math.min(value, Math.max(0, duration - 0.05))).toFixed(3);
+      }}
+    }}
+  }}
+
+  async function playLocatorWindow() {{
+    if (!locatorPart || !locatorStart || !locatorDuration || !locatorPlayer || !locatorStatus) return;
+    const sourceId = locatorPart.value || '';
+    const sourceDuration = manualPartDuration(sourceId);
+    if (!sourceId || sourceDuration <= 0) {{
+      locatorStatus.textContent = 'У выбранной части записи нет доступной длительности.';
+      return;
+    }}
+    let start = Number(locatorStart.value);
+    if (!Number.isFinite(start)) start = 0;
+    start = Math.max(0, Math.min(start, Math.max(0, sourceDuration - 0.05)));
+    let length = Number(locatorDuration.value);
+    if (!Number.isFinite(length) || length <= 0) length = 20;
+    length = Math.max(0.1, Math.min(length, Math.max(0.1, Math.min(60, sourceDuration - start))));
+    const end = Math.min(sourceDuration, start + length);
+    locatorStart.value = start.toFixed(3);
+    locatorDuration.value = (end - start).toFixed(3);
+    locatorStatus.textContent = 'Готовим окно…';
+    try {{
+      const response = await fetch(`/api/targets/${{encodeURIComponent(clipId)}}/playback-plan`, {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{
+          mode: 'clip',
+          context_sec: 0,
+          segments: [{{source_audio_id: sourceId, start_sec: start, end_sec: end}}]
+        }})
+      }});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Не удалось подготовить окно');
+      const resolved = (data.source_segments && data.source_segments[0]) || {{}};
+      locatorWindow = {{
+        source_audio_id: resolved.source_audio_id || sourceId,
+        start_sec: Number(resolved.start_sec ?? start),
+        end_sec: Number(resolved.end_sec ?? end)
+      }};
+      locatorPlayer.src = data.audio_url;
+      locatorPlayer.load();
+      locatorStatus.textContent = `Окно: ${{locatorWindow.start_sec.toFixed(3)}}–${{locatorWindow.end_sec.toFixed(3)}} с`;
+      try {{
+        await locatorPlayer.play();
+      }} catch (_) {{
+        locatorStatus.textContent += ' · Нажмите ▶ в плеере для запуска.';
+      }}
+    }} catch (error) {{
+      locatorStatus.textContent = error.message || String(error);
+    }}
+  }}
+
+  function markManualBoundary(field) {{
+    if (!locatorWindow || !locatorPlayer || !locatorPlayer.src || !locatorStatus) {{
+      if (locatorStatus) locatorStatus.textContent = 'Сначала прослушайте окно, затем отметьте границу.';
+      return;
+    }}
+    const sourceDuration = manualPartDuration(locatorWindow.source_audio_id);
+    let absolute = locatorWindow.start_sec + Number(locatorPlayer.currentTime || 0);
+    if (sourceDuration > 0) absolute = Math.max(0, Math.min(absolute, sourceDuration));
+    const row = ensureManualRow();
+    const sourceSelect = row.querySelector('[data-field="source"]');
+    if (sourceSelect) {{
+      sourceSelect.value = locatorWindow.source_audio_id;
+      updateManualRowSource(row, locatorWindow.source_audio_id);
+    }}
+    const input = row.querySelector(`[data-field="${{field}}"]`);
+    if (input) input.value = absolute.toFixed(3);
+    setActiveManualRow(row);
+    locatorStatus.textContent = field === 'start'
+      ? `Начало: ${{absolute.toFixed(3)}} с`
+      : `Конец: ${{absolute.toFixed(3)}} с`;
+  }}
+
+  if (manualMode && locatorPart) {{
+    clampLocatorStart();
+    locatorPart.addEventListener('change', () => {{
+      clampLocatorStart();
+      locatorWindow = null;
+    }});
+    if (playLocatorButton) playLocatorButton.addEventListener('click', () => {{ void playLocatorWindow(); }});
+    if (markStartButton) markStartButton.addEventListener('click', () => markManualBoundary('start'));
+    if (markEndButton) markEndButton.addEventListener('click', () => markManualBoundary('end'));
+  }}
 
   function normalizedLabel(value) {{
     return String(value || '')
@@ -3775,12 +4228,164 @@ document.addEventListener('DOMContentLoaded', () => {{
 }});
 </script>
 """
+    locator_html = ""
+    if manual_mode:
+        if not parts:
+            locator_html = f"""
+<div class="panel" id="manual-locator">
+  <h3>Поиск фрагмента в аудио</h3>
+  <p class="warning">Для записи не зарегистрированы доступные части MP3.</p>
+</div>
+"""
+        else:
+            suggested = manual_locator.get("suggested_window") or {}
+            suggested_source_id = str(suggested.get("source_audio_id") or "")
+            selected_source_id = suggested_source_id
+            if selected_source_id not in parts_by_id:
+                selected_source_id = next(
+                    (
+                        str(part["source_audio_id"])
+                        for part in parts
+                        if part.get("availability") == "available"
+                    ),
+                    str(parts[0]["source_audio_id"]),
+                )
+            selected_part = parts_by_id.get(selected_source_id, {})
+            selected_duration = selected_part.get("duration_seconds")
+            try:
+                suggested_start = float(suggested.get("start_sec") or 0.0)
+                suggested_end = float(suggested.get("end_sec") or 0.0)
+            except (TypeError, ValueError):
+                suggested_start = 0.0
+                suggested_end = 0.0
+            if suggested_source_id != selected_source_id:
+                suggested_start = 0.0
+                suggested_end = 0.0
+            locator_length = (
+                suggested_end - suggested_start
+                if suggested_end > suggested_start
+                else 20.0
+            )
+            locator_length = max(1.0, min(60.0, locator_length))
+            if (
+                isinstance(selected_duration, (int, float))
+                and math.isfinite(float(selected_duration))
+                and float(selected_duration) > 0
+            ):
+                suggested_start = max(
+                    0.0,
+                    min(suggested_start, max(0.0, float(selected_duration) - 0.05)),
+                )
+                locator_length = min(
+                    locator_length,
+                    max(1.0, float(selected_duration) - suggested_start),
+                )
+            locator_options = []
+            for part in parts:
+                part_id = str(part["source_audio_id"])
+                label = str(part.get("file_name") or part_id)
+                if part.get("duration_seconds") is not None:
+                    label += f" · {_format_seconds(part.get('duration_seconds'))}"
+                if part.get("availability") and part["availability"] != "available":
+                    label += f" · {part['availability']}"
+                selected_attr = " selected" if part_id == selected_source_id else ""
+                locator_options.append(
+                    f'<option value="{_esc(part_id)}"{selected_attr}>{_esc(label)}</option>'
+                )
+            hint_parts = []
+            for label, neighbour in (
+                ("Предыдущая привязанная цель", manual_locator.get("previous")),
+                ("Следующая привязанная цель", manual_locator.get("next")),
+            ):
+                if isinstance(neighbour, dict):
+                    hint_parts.append(
+                        f"{label}: <span class=\"mono\">{_esc(neighbour.get('target_id') or neighbour.get('clip_id') or '')}</span> "
+                        f"({_esc(_format_seconds(neighbour.get('start_sec')))}–"
+                        f"{_esc(_format_seconds(neighbour.get('end_sec')))})"
+                    )
+            neighbour_hint = (
+                '<p class="muted">' + " · ".join(hint_parts) + "</p>"
+                if hint_parts
+                else '<p class="muted">Соседние привязанные цели пока не задают окно поиска.</p>'
+            )
+            locator_html = f"""
+<div class="panel" id="manual-locator">
+  <h3>Поиск фрагмента в аудио</h3>
+  <p class="muted">Прослушайте окно 20–30 секунд, затем нажмите «Начало здесь» и «Конец здесь». Значения можно поправить в таблице ниже.</p>
+  {neighbour_hint}
+  <div class="filter-row">
+    <div class="field">
+      <label for="locator-part">Часть записи</label>
+      <select id="locator-part">{''.join(locator_options)}</select>
+    </div>
+    <div class="field">
+      <label for="locator-start">Начало окна, с</label>
+      <input id="locator-start" type="number" min="0" step="any" value="{_esc(f'{suggested_start:.3f}')}">
+    </div>
+    <div class="field">
+      <label for="locator-duration">Длина окна, с</label>
+      <input id="locator-duration" type="number" min="1" max="60" step="any" value="{_esc(f'{locator_length:.3f}')}">
+    </div>
+    <button type="button" id="play-locator">Прослушать окно</button>
+  </div>
+  <audio id="locator-player" controls preload="none"></audio>
+  <p id="locator-status" class="muted">Окно подготовлено по соседним привязанным целям; его можно изменить.</p>
+  <div class="playback-controls">
+    <button type="button" id="mark-start">Начало здесь</button>
+    <button type="button" id="mark-end">Конец здесь</button>
+  </div>
+</div>
+"""
+    manual_hidden_inputs = (
+        '<input type="hidden" name="segments_source" value="manual">'
+        '<input type="hidden" name="manual_next" value="needs_manual">'
+        if manual_mode
+        else ""
+    )
+    current_proposal = detail.get("current_proposal")
+    restore_link_html = ""
+    if current_proposal and current_proposal.get("segments"):
+        restore_label = (
+            "Подставить границы предложения"
+            if manual_mode
+            else "Восстановить границы предложения"
+        )
+        restore_link_html = (
+            f'<a class="button secondary" href="{restore_url}">{_esc(restore_label)}</a>'
+        )
+    mode_link_html = ""
+    if manual_mode and normal_editor_url:
+        mode_link_html = (
+            f'<a class="button secondary" href="{_esc(normal_editor_url)}">Обычный редактор</a>'
+        )
+    elif not manual_mode and manual_url:
+        mode_link_html = (
+            f'<a class="button secondary" href="{_esc(manual_url)}">Перепривязать вручную</a>'
+        )
+    editor_title = (
+        "Ручная привязка и предпрослушивание"
+        if manual_mode
+        else "Границы и предпрослушивание"
+    )
+    editor_hint = (
+        "Добавьте один или несколько сегментов, задайте границы через локатор или числом и проверьте результат. Метки актёра и роли сохраняются вместе с ручной привязкой."
+        if manual_mode
+        else "Изменяйте начало и конец каждого сегмента. Кнопки прослушивания используют текущие значения полей, включая несохранённые правки."
+    )
+    save_label = "Сохранить ручную привязку" if manual_mode else "Сохранить"
+    save_next_label = (
+        "Сохранить и перейти к следующему не найденному"
+        if manual_mode
+        else "Сохранить и далее"
+    )
     return f"""
 <div class="panel" id="boundary-editor">
-  <h2>Границы и предпрослушивание</h2>
-  <p class="muted">Изменяйте начало и конец каждого сегмента. Кнопки прослушивания используют текущие значения полей, включая несохранённые правки.</p>
+  <h2>{_esc(editor_title)}</h2>
+  <p class="muted">{_esc(editor_hint)}</p>
+  {locator_html}
   <form id="boundary-form" method="post" action="/targets/{quote(clip_id)}/review">
-    <input type="hidden" name="segment_count" value="{len(segments)}">
+    <input id="segment-count" type="hidden" name="segment_count" value="{len(segments)}">
+    {manual_hidden_inputs}
     {view_kind_input}
     {table_html}
     <div class="meta-flags">
@@ -3796,14 +4401,15 @@ document.addEventListener('DOMContentLoaded', () => {{
       </div>
       <a id="play-clip" class="button secondary" href="{clip_url}">Прослушать клип</a>
       <a id="play-context" class="button secondary" href="{context_url}">Прослушать с контекстом</a>
-      <a class="button secondary" href="{restore_url}">Восстановить границы предложения</a>
+      {restore_link_html}
+      {mode_link_html}
     </div>
     <audio id="review-player" controls preload="none"></audio>
     <p id="playback-status" class="muted">Предпрослушивание использует текущие значения полей, включая несохранённые изменения.</p>
     <div id="playback-plan"></div>
     <div class="pager">
-      <button type="submit" name="after" value="stay">Сохранить</button>
-      <button type="submit" name="after" value="next" data-preserve-scroll="1">Сохранить и далее</button>
+      <button type="submit" name="after" value="stay">{_esc(save_label)}</button>
+      <button type="submit" name="after" value="next" data-preserve-scroll="1">{_esc(save_next_label)}</button>
       {skip_button}
     </div>
   </form>
@@ -3824,6 +4430,7 @@ def _render_target(
     edited_cast_candidates: list[dict[str, Any]] | None = None,
     view_target_kind: str | None = None,
     queue_state: _QueueViewState | None = None,
+    force_manual: bool = False,
 ) -> bytes:
     clip = detail["clip"]
     section = detail["section"]
@@ -3838,6 +4445,31 @@ def _render_target(
         )
     view_target_kind = queue_state.target_kind
     target_query = queue_state.query_params()
+    manual_existing = bool(
+        isinstance(review, dict)
+        and review.get("segments_source") == "manual"
+    )
+    manual_mode = bool(
+        clip["text_is_current"]
+        and (
+            force_manual
+            or manual_existing
+            or queue_context.get("needs_manual_link")
+        )
+    )
+    manual_query = dict(target_query)
+    manual_query["manual"] = "1"
+    manual_url = f"/targets/{quote(clip['clip_id'])}"
+    if manual_query:
+        manual_url += "?" + urlencode(manual_query)
+    normal_query = {
+        key: value
+        for key, value in target_query.items()
+        if key not in ("manual", "restore")
+    }
+    normal_editor_url = f"/targets/{quote(clip['clip_id'])}"
+    if normal_query:
+        normal_editor_url += "?" + urlencode(normal_query)
 
     def target_url(clip_target_id: str) -> str:
         href = f"/targets/{quote(clip_target_id)}"
@@ -3902,6 +4534,10 @@ def _render_target(
         badges.append(_badge(f"reviewed r{review['review_revision']}", "ok"))
     else:
         badges.append(_badge("unreviewed", "neutral"))
+    if manual_existing:
+        badges.append(_badge("manual link", "info"))
+    elif queue_context.get("needs_manual_link"):
+        badges.append(_badge("needs manual link", "bad"))
     if queue_context.get("skipped"):
         badges.append(_badge("skipped", "warn"))
     if detail["proposal_changed"]:
@@ -3926,16 +4562,29 @@ def _render_target(
             "Проверка при пропуске не создаётся; цель можно вернуть в очередь.</div>"
         )
     if clip["latest_state"] == "not_found":
-        warnings.append(
-            f'<div class="warning">Последнее выравнивание не нашло эту цель: '
-            f'<span class="mono">{_esc(proposal.get("reason") if proposal else "")}</span>. '
-            "Запись и сохранённая проверка оставлены в библиотеке.</div>"
-        )
+        if manual_existing:
+            warnings.append(
+                f'<div class="warning">Выравнивание не нашло цель: '
+                f'<span class="mono">{_esc(proposal.get("reason") if proposal else "")}</span>. '
+                "Сохранена ручная привязка; статус выравнивания остаётся not_found.</div>"
+            )
+        else:
+            warnings.append(
+                f'<div class="warning">Последнее выравнивание не нашло эту цель: '
+                f'<span class="mono">{_esc(proposal.get("reason") if proposal else "")}</span>. '
+                "Её можно привязать вручную ниже.</div>"
+            )
     if clip["latest_state"] == "absent":
-        warnings.append(
-            '<div class="warning">Цель отсутствует в последнем импортированном выравнивании для '
-            "её раздела. Сохранённые данные и проверка не удалены.</div>"
-        )
+        if manual_existing:
+            warnings.append(
+                '<div class="warning">Цель отсутствует в последнем импортированном '
+                "выравнивании для её раздела. Ручная привязка сохранена.</div>"
+            )
+        else:
+            warnings.append(
+                '<div class="warning">Цель отсутствует в последнем импортированном выравнивании для '
+                "её раздела. Её можно привязать вручную ниже.</div>"
+            )
     if detail["proposal_changed"]:
         changed = ", ".join(detail["changed_fields"])
         warnings.append(
@@ -3961,9 +4610,46 @@ def _render_target(
 
     editor_html = ""
     sidebar_html = ""
-    if queue_context["eligible"] and proposal and proposal["status"] == "found":
+    normal_editor = bool(
+        not manual_mode
+        and queue_context["eligible"]
+        and proposal
+        and proposal["status"] == "found"
+    )
+    if normal_editor or manual_mode:
         if edited_segments is not None:
             editable_segments = edited_segments
+        elif manual_mode:
+            if restore_proposal and proposal and proposal.get("segments"):
+                editable_segments = proposal["segments"]
+            elif review and review.get("segments"):
+                editable_segments = review["segments"]
+            elif proposal and proposal["status"] == "found" and proposal.get("segments"):
+                editable_segments = proposal["segments"]
+            else:
+                suggested = (detail.get("manual_locator") or {}).get("suggested_window") or {}
+                parts = (detail.get("manual_locator") or {}).get("parts") or []
+                suggested_source_id = str(suggested.get("source_audio_id") or "")
+                if not suggested_source_id:
+                    suggested_source_id = next(
+                        (
+                            str(part["source_audio_id"])
+                            for part in parts
+                            if isinstance(part, dict) and part.get("source_audio_id")
+                        ),
+                        "",
+                    )
+                editable_segments = (
+                    [
+                        {
+                            "source_audio_id": suggested_source_id,
+                            "start_sec": None,
+                            "end_sec": None,
+                        }
+                    ]
+                    if suggested_source_id
+                    else []
+                )
         elif restore_proposal:
             editable_segments = proposal["segments"]
         elif review and review.get("segments"):
@@ -3978,18 +4664,24 @@ def _render_target(
         elif review is not None:
             editable_start_trimmed = bool(review.get("start_trimmed"))
             editable_end_trimmed = bool(review.get("end_trimmed"))
-        else:
+        elif proposal is not None:
             editable_start_trimmed = bool(proposal.get("start_trimmed"))
             editable_end_trimmed = bool(proposal.get("end_trimmed"))
+        else:
+            editable_start_trimmed = False
+            editable_end_trimmed = False
         editor_html = _render_boundary_editor(
             detail,
             editable_segments,
+            manual_mode=manual_mode,
             start_trimmed=editable_start_trimmed,
             end_trimmed=editable_end_trimmed,
             has_error=bool(error),
             view_target_kind=view_target_kind,
             queue_state=queue_state,
-            can_skip=review is None,
+            can_skip=bool(review is None and queue_context.get("alignment_active")),
+            manual_url=manual_url,
+            normal_editor_url=normal_editor_url,
         )
         label_values = _effective_label_values(detail, edited_labels)
         candidates = (
@@ -4047,17 +4739,50 @@ def _render_target(
             _badge(flag, "info") for flag in review.get("quality_flags") or []
         ) or '<span class="muted">нет</span>'
         review_action = ""
-        if detail["proposal_changed"] and detail["queue"]["eligible"]:
+        if (
+            proposal
+            and proposal.get("segments")
+            and (detail["proposal_changed"] or manual_existing)
+        ):
+            proposal_fields = [
+                f'<input type="hidden" name="segment_count" value="{len(proposal["segments"])}">',
+                '<input type="hidden" name="segments_source" value="alignment">',
+                (
+                    '<input type="hidden" name="start_trimmed" value="'
+                    + ("1" if proposal.get("start_trimmed") else "0")
+                    + '">'
+                ),
+                (
+                    '<input type="hidden" name="end_trimmed" value="'
+                    + ("1" if proposal.get("end_trimmed") else "0")
+                    + '">'
+                ),
+            ]
+            for index, segment in enumerate(proposal["segments"]):
+                proposal_fields.extend(
+                    [
+                        f'<input type="hidden" name="segment_{index}_source_audio_id" value="{_esc(segment.get("source_audio_id") or "")}">',
+                        f'<input type="hidden" name="segment_{index}_start_sec" value="{_esc(_format_edit_value(segment.get("start_sec")))}">',
+                        f'<input type="hidden" name="segment_{index}_end_sec" value="{_esc(_format_edit_value(segment.get("end_sec")))}">',
+                    ]
+                )
+            action_label = (
+                "Использовать предложенные границы"
+                if manual_existing
+                else "Принять текущее предложение как проверенное"
+            )
             review_action = f"""
 <form class="inline-form" method="post" action="/targets/{quote(clip['clip_id'])}/review">
   {view_kind_form_input}
-  <button type="submit" class="secondary">Принять текущее предложение как проверенное</button>
+  {''.join(proposal_fields)}
+  <button type="submit" class="secondary">{_esc(action_label)}</button>
 </form>
 """
         review_html = f"""
 <div class="panel">
   <h2>Сохранённая проверка</h2>
   <p><strong>revision {_esc(review['review_revision'])}</strong> · {_esc(review['review_status'])} ·
+  segments_source=<span class="mono">{_esc(review.get('segments_source') or 'alignment')}</span> ·
   basis <span class="mono">{_esc(review['basis_proposal_id'])}</span></p>
   {_render_segment_table(review_segment_details)}
   <div class="meta-grid">
@@ -4087,7 +4812,11 @@ def _render_target(
         review_note = (
             "Цель пропущена. Верните её в очередь, чтобы изменить границы и сохранить проверку."
             if queue_context.get("skipped")
-            else "Запись ещё не проверена. Исправьте границы и метаданные в блоке выше и нажмите «Сохранить» или «Сохранить и далее»."
+            else (
+                "Автоматическое выравнивание не дало интервалов для этой цели. Заполните ручную привязку и метки в блоке выше."
+                if manual_mode
+                else "Запись ещё не проверена. Исправьте границы и метаданные в блоке выше и нажмите «Сохранить» или «Сохранить и далее»."
+            )
         )
         review_html = f"""
 <div class="panel">
@@ -4995,6 +5724,11 @@ class AnnotationApplication:
                 queue_filters=queue_state.filters,
             )
             restore_proposal = query.get("restore") == "proposal"
+            force_manual = str(query.get("manual") or "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
             notice = query.get("notice")
             if restore_proposal and not notice:
                 notice = "В редакторе восстановлены границы текущего предложения."
@@ -5005,6 +5739,7 @@ class AnnotationApplication:
                     restore_proposal=restore_proposal,
                     view_target_kind=queue_state.target_kind,
                     queue_state=queue_state,
+                    force_manual=force_manual,
                 )
             )
         raise AnnotationNotFoundError(f"route not found: {path}")
@@ -5180,6 +5915,7 @@ class AnnotationApplication:
                 self.library.save_review(
                     clip_id,
                     segments=payload.get("segments"),
+                    segments_source=payload.get("segments_source"),
                     start_trimmed=payload.get("start_trimmed"),
                     end_trimmed=payload.get("end_trimmed"),
                     role_id=payload.get("role_id"),
@@ -5237,6 +5973,7 @@ class AnnotationApplication:
                 for key, values in form_values.items()
             }
             segments: list[dict[str, Any]] | None = None
+            segments_source = form.get("segments_source") or None
             start_trimmed: bool | None = None
             end_trimmed: bool | None = None
             queue_state = _queue_state_from_form(form)
@@ -5301,6 +6038,7 @@ class AnnotationApplication:
                 self.library.save_review(
                     clip_id,
                     segments=segments,
+                    segments_source=segments_source,
                     start_trimmed=start_trimmed,
                     end_trimmed=end_trimmed,
                     role_id=role_id,
@@ -5359,25 +6097,51 @@ class AnnotationApplication:
                         edited_cast_candidates=edited_cast_candidates,
                         view_target_kind=queue_state.target_kind,
                         queue_state=queue_state,
+                        force_manual=segments_source == "manual",
                     ),
                     status=400,
                 )
             if form.get("after") == "next":
-                next_clip_id = self.library.next_unreviewed_clip_id(
-                    clip_id,
-                    target_kind=queue_state.target_kind,
-                    queue_filters=queue_state.filters,
-                )
-                if next_clip_id and next_clip_id != clip_id:
-                    return self._redirect(
-                        self._target_path(next_clip_id, queue_state=queue_state)
+                manual_next = form.get("manual_next") == "needs_manual"
+                if manual_next:
+                    next_clip_id = self.library.next_needs_manual_clip_id(
+                        clip_id,
+                        target_kind=queue_state.target_kind,
+                        queue_filters=queue_state.filters,
                     )
-                queue_params = {"scope": "active"}
+                else:
+                    next_clip_id = self.library.next_unreviewed_clip_id(
+                        clip_id,
+                        target_kind=queue_state.target_kind,
+                        queue_filters=queue_state.filters,
+                    )
+                if next_clip_id and next_clip_id != clip_id:
+                    next_location = self._target_path(
+                        next_clip_id,
+                        queue_state=queue_state,
+                    )
+                    if manual_next:
+                        next_location += ("&" if "?" in next_location else "?") + "manual=1"
+                    return self._redirect(
+                        next_location
+                    )
+                queue_params = {
+                    "scope": "needs_manual" if manual_next else "active"
+                }
                 queue_params.update(queue_state.query_params())
                 queue_params["notice"] = (
-                    "Дальше нет непроверенных целей по выбранным фильтрам."
-                    if queue_state.target_kind or queue_state.filters.active_count
-                    else "Все доступные цели проверены."
+                    "Дальше нет целей, требующих ручной привязки, по выбранным фильтрам."
+                    if manual_next
+                    and (queue_state.target_kind or queue_state.filters.active_count)
+                    else (
+                        "Дальше нет непроверенных целей по выбранным фильтрам."
+                        if queue_state.target_kind or queue_state.filters.active_count
+                        else (
+                            "Все цели, требующие ручной привязки, обработаны."
+                            if manual_next
+                            else "Все доступные цели проверены."
+                        )
+                    )
                 )
                 return self._redirect(f"/queue?{urlencode(queue_params)}")
             return self._redirect(

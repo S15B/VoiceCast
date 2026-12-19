@@ -27,6 +27,7 @@ from .models import (
     MAX_COLLECTION_VOLUMES,
     PREPARATION_RUN_SCHEMA_VERSION,
     QUALITY_FLAG_CATALOG,
+    REVIEW_SEGMENT_SOURCES,
     AnnotationError,
     AnnotationImportError,
     AnnotationNotFoundError,
@@ -77,6 +78,7 @@ LABEL_COMPLETENESS_FILTERS = (
     "both_missing",
 )
 REVIEW_STATE_FILTERS = ("reviewed", "unreviewed")
+MANUAL_LOCATOR_SECONDS = 20.0
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,7 @@ class QueueFilters:
     review_state: str | None = None
     label_completeness: str | None = None
     quality_flag: str | None = None
+    segments_source: str | None = None
     start_trimmed: bool | None = None
     end_trimmed: bool | None = None
     cross_file: bool | None = None
@@ -112,6 +115,7 @@ class QueueFilters:
                 self.review_state,
                 self.label_completeness,
                 self.quality_flag,
+                self.segments_source,
                 self.start_trimmed,
                 self.end_trimmed,
                 self.cross_file,
@@ -140,6 +144,7 @@ class QueueFilters:
             "review_state",
             "label_completeness",
             "quality_flag",
+            "segments_source",
         ):
             value = getattr(self, key)
             if value:
@@ -518,6 +523,7 @@ def normalize_queue_filters(
     review_state: Any = None,
     label_completeness: Any = None,
     quality_flag: Any = None,
+    segments_source: Any = None,
     start_trimmed: Any = None,
     end_trimmed: Any = None,
     cross_file: Any = None,
@@ -569,6 +575,15 @@ def normalize_queue_filters(
         if len(quality) > 128:
             raise AnnotationError("quality_flag is too long (max 128 characters)")
 
+    segments_source_value: str | None = None
+    if segments_source is not None and str(segments_source).strip():
+        segments_source_value = str(segments_source).strip()
+        if segments_source_value not in REVIEW_SEGMENT_SOURCES:
+            raise AnnotationError(
+                "segments_source must be one of "
+                + ", ".join(REVIEW_SEGMENT_SOURCES)
+            )
+
     return QueueFilters(
         volume_id=volume_key,
         story_id=story_key,
@@ -581,6 +596,7 @@ def normalize_queue_filters(
         review_state=review_state_value,
         label_completeness=completeness,
         quality_flag=quality,
+        segments_source=segments_source_value,
         start_trimmed=_optional_queue_bool(start_trimmed, "start_trimmed"),
         end_trimmed=_optional_queue_bool(end_trimmed, "end_trimmed"),
         cross_file=_optional_queue_bool(cross_file, "cross_file"),
@@ -4011,6 +4027,7 @@ class AnnotationLibrary:
                 rv.review_status,
                 rv.basis_proposal_id,
                 rv.basis_proposal_hash,
+                rv.segments_source AS review_segments_source,
                 rv.segments_json AS review_segments_json,
                 rv.start_trimmed AS review_start_trimmed,
                 rv.end_trimmed AS review_end_trimmed,
@@ -4081,11 +4098,39 @@ class AnnotationLibrary:
 
     @staticmethod
     def _is_active(row: dict[str, Any]) -> bool:
+        """Return whether the latest alignment found usable audio intervals."""
         return (
             row["latest_state"] == "found"
             and row["proposal_status"] == "found"
             and bool(json.loads(row["proposal_segments_json"]))
         )
+
+    @classmethod
+    def _is_manual_linked(cls, row: dict[str, Any]) -> bool:
+        return (
+            row.get("review_revision") is not None
+            and cls._effective_segments_source(row) == "manual"
+            and bool(cls._segment_list(row.get("review_segments_json")))
+        )
+
+    @classmethod
+    def _is_queue_eligible(cls, row: dict[str, Any]) -> bool:
+        """Return whether a clip has usable intervals for review and filters."""
+        return cls._is_active(row) or cls._is_manual_linked(row)
+
+    @classmethod
+    def _needs_manual_link(cls, row: dict[str, Any]) -> bool:
+        return (
+            row.get("latest_state") in ("not_found", "absent")
+            and not cls._is_manual_linked(row)
+        )
+
+    @staticmethod
+    def _effective_segments_source(row: dict[str, Any]) -> str:
+        if row.get("review_revision") is None:
+            return "alignment"
+        source = str(row.get("review_segments_source") or "alignment")
+        return source if source in REVIEW_SEGMENT_SOURCES else "alignment"
 
     @staticmethod
     def _effective_trim_flags(row: dict[str, Any]) -> tuple[bool, bool]:
@@ -4158,6 +4203,8 @@ class AnnotationLibrary:
             "start_trimmed": start_trimmed,
             "end_trimmed": end_trimmed,
             "cross_file": len(source_audio_ids) > 1,
+            "segments_source": self._effective_segments_source(row),
+            "manual_linked": self._is_manual_linked(row),
         }
 
     @staticmethod
@@ -4225,6 +4272,11 @@ class AnnotationLibrary:
         if filters.quality_flag and (
             not metrics["reviewed"]
             or filters.quality_flag not in metrics["quality_flags"]
+        ):
+            return False
+        if (
+            filters.segments_source
+            and metrics["segments_source"] != filters.segments_source
         ):
             return False
         if (
@@ -4470,12 +4522,21 @@ class AnnotationLibrary:
             and matching_row["text_is_current"]
             and self._is_active(matching_row)
         )
+        manual_linked = bool(
+            matching_row is not None and self._is_manual_linked(matching_row)
+        )
         skipped = bool(matching_row and matching_row.get("skipped_at"))
+        needs_manual_link = bool(
+            matching_row is not None
+            and matching_row["text_is_current"]
+            and self._needs_manual_link(matching_row)
+            and not skipped
+        )
         active_rows: list[dict[str, Any]] = []
         for row in all_rows:
             if not (
                 row["text_is_current"]
-                and self._is_active(row)
+                and self._is_queue_eligible(row)
                 and not row.get("skipped_at")
             ):
                 continue
@@ -4509,6 +4570,8 @@ class AnnotationLibrary:
         return {
             "eligible": active_index is not None,
             "alignment_active": alignment_active,
+            "manual_linked": manual_linked,
+            "needs_manual_link": needs_manual_link,
             "skipped": skipped,
             "position": active_index + 1 if active_index is not None else None,
             "total": len(active_rows),
@@ -4548,8 +4611,16 @@ class AnnotationLibrary:
             reviewed and row["basis_proposal_id"] != row["current_proposal_id"]
         )
         alignment_active = bool(row["text_is_current"] and self._is_active(row))
+        manual_linked = bool(self._is_manual_linked(row))
+        needs_manual_link = bool(
+            row["text_is_current"] and self._needs_manual_link(row)
+        )
         skipped = bool(row.get("skipped_at"))
-        queue_eligible = alignment_active and not skipped
+        queue_eligible = bool(
+            row["text_is_current"]
+            and (alignment_active or manual_linked)
+            and not skipped
+        )
         start_trimmed, end_trimmed = self._effective_trim_flags(row)
         target_text = self._highlight_target(row)
         snippet = target_text if len(target_text) <= 140 else target_text[:137] + "..."
@@ -4584,7 +4655,8 @@ class AnnotationLibrary:
             "segments": segments,
             "effective_segments": effective_segments,
             "audio_files": raw_audio_files,
-            "segment_count": len(segments),
+            "segment_count": len(effective_segments),
+            "segments_source": metrics["segments_source"],
             "source_audio_ids": list(metrics["source_audio_ids"]),
             "duration_seconds": metrics["duration_seconds"],
             "start_trimmed": start_trimmed,
@@ -4600,6 +4672,8 @@ class AnnotationLibrary:
             "proposal_changed": proposal_changed,
             "queue_position": queue_position,
             "alignment_active": alignment_active,
+            "manual_linked": manual_linked,
+            "needs_manual_link": needs_manual_link,
             "skipped": skipped,
             "skipped_at": row.get("skipped_at"),
             "queue_eligible": queue_eligible,
@@ -4621,6 +4695,7 @@ class AnnotationLibrary:
         review_state: Any = None,
         label_completeness: Any = None,
         quality_flag: Any = None,
+        segments_source: Any = None,
         start_trimmed: Any = None,
         end_trimmed: Any = None,
         cross_file: Any = None,
@@ -4628,7 +4703,16 @@ class AnnotationLibrary:
         limit: int | None = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
-        if scope not in {"active", "skipped", "retained", "changed", "reviewed", "all"}:
+        if scope not in {
+            "active",
+            "needs_manual",
+            "manual",
+            "skipped",
+            "retained",
+            "changed",
+            "reviewed",
+            "all",
+        }:
             raise AnnotationError(f"unknown queue scope: {scope}")
         if target_kind is not None and target_kind not in ("paragraph", "direct_speech"):
             raise AnnotationError("target_kind must be paragraph or direct_speech")
@@ -4649,6 +4733,7 @@ class AnnotationLibrary:
                 review_state=review_state,
                 label_completeness=label_completeness,
                 quality_flag=quality_flag,
+                segments_source=segments_source,
                 start_trimmed=start_trimmed,
                 end_trimmed=end_trimmed,
                 cross_file=cross_file,
@@ -4674,7 +4759,7 @@ class AnnotationLibrary:
         for row, _metrics in matched_rows:
             if (
                 row["text_is_current"]
-                and self._is_active(row)
+                and self._is_queue_eligible(row)
                 and not row.get("skipped_at")
             ):
                 active_counter += 1
@@ -4684,12 +4769,26 @@ class AnnotationLibrary:
         active_total_after_filters = 0
         active_reviewed_after_filters = 0
         skipped_total_after_filters = 0
+        manual_total_after_filters = 0
+        needs_manual_total_after_filters = 0
         for row, metrics in matched_rows:
             alignment_active = bool(
                 row["text_is_current"] and self._is_active(row)
             )
+            manual_linked = bool(
+                row["text_is_current"] and self._is_manual_linked(row)
+            )
             skipped = bool(row.get("skipped_at"))
-            active = alignment_active and not skipped
+            active = bool(
+                row["text_is_current"]
+                and (alignment_active or manual_linked)
+                and not skipped
+            )
+            needs_manual = bool(
+                row["text_is_current"]
+                and self._needs_manual_link(row)
+                and not skipped
+            )
             reviewed = row["review_revision"] is not None
             item = self._row_to_queue_item(
                 row,
@@ -4698,15 +4797,23 @@ class AnnotationLibrary:
             )
             if skipped:
                 skipped_total_after_filters += 1
+            if manual_linked:
+                manual_total_after_filters += 1
+            if needs_manual:
+                needs_manual_total_after_filters += 1
             if active:
                 active_total_after_filters += 1
                 if reviewed:
                     active_reviewed_after_filters += 1
             if scope == "active" and not active:
                 continue
+            if scope == "needs_manual" and not needs_manual:
+                continue
+            if scope == "manual" and not manual_linked:
+                continue
             if scope == "skipped" and not skipped:
                 continue
-            if scope == "retained" and alignment_active:
+            if scope == "retained" and (active or skipped):
                 continue
             if scope == "changed" and not item["proposal_changed"]:
                 continue
@@ -4728,6 +4835,8 @@ class AnnotationLibrary:
             "reviewed_total": active_reviewed_after_filters,
             "unreviewed_total": active_total_after_filters - active_reviewed_after_filters,
             "skipped_total": skipped_total_after_filters,
+            "manual_total": manual_total_after_filters,
+            "needs_manual_total": needs_manual_total_after_filters,
             "active_filters": filters.active_count,
             "items": page_items,
         }
@@ -4928,6 +5037,180 @@ class AnnotationLibrary:
             }
         return {}
 
+    def _manual_locator_context(
+        self,
+        connection: sqlite3.Connection,
+        all_rows: list[dict[str, Any]],
+        clip_row: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Return recording parts and a listening window around linked neighbours."""
+        recording_id = str(clip_row["recording_id"])
+        raw_parts = self._recording_parts(connection, recording_id)
+        parts: list[dict[str, Any]] = []
+        duration_by_source: dict[str, float] = {}
+        for part in raw_parts:
+            duration = self._part_duration(part)
+            source_id = str(part["source_audio_id"])
+            duration_by_source[source_id] = float(duration) if duration is not None else 0.0
+            parts.append(
+                {
+                    "source_audio_id": source_id,
+                    "position": int(part["position"]),
+                    "file_name": part.get("file_name") or part.get("reference_path"),
+                    "duration_seconds": duration,
+                    "availability": part.get("availability"),
+                }
+            )
+
+        recording_rows = [
+            row
+            for row in all_rows
+            if row["recording_id"] == recording_id and row["text_is_current"]
+        ]
+        current_index = next(
+            (
+                index
+                for index, row in enumerate(recording_rows)
+                if row["clip_id"] == clip_row["clip_id"]
+            ),
+            None,
+        )
+
+        def linked_segments(row: dict[str, Any]) -> list[dict[str, Any]]:
+            if row["clip_id"] == clip_row["clip_id"] or row.get("skipped_at"):
+                return []
+            if not (self._is_active(row) or self._is_manual_linked(row)):
+                return []
+            return self._effective_segments(row)
+
+        previous_row: dict[str, Any] | None = None
+        previous_segments: list[dict[str, Any]] = []
+        next_row: dict[str, Any] | None = None
+        next_segments: list[dict[str, Any]] = []
+        if current_index is not None:
+            for row in reversed(recording_rows[:current_index]):
+                segments = linked_segments(row)
+                if segments:
+                    previous_row = row
+                    previous_segments = segments
+                    break
+            for row in recording_rows[current_index + 1 :]:
+                segments = linked_segments(row)
+                if segments:
+                    next_row = row
+                    next_segments = segments
+                    break
+
+        previous_segment = previous_segments[-1] if previous_segments else None
+        next_segment = next_segments[0] if next_segments else None
+
+        def segment_view(
+            row: dict[str, Any] | None,
+            segment: dict[str, Any] | None,
+        ) -> dict[str, Any] | None:
+            if row is None or segment is None:
+                return None
+            return {
+                "clip_id": row["clip_id"],
+                "target_id": row["target_id"],
+                "source_audio_id": segment.get("source_audio_id"),
+                "start_sec": segment.get("start_sec"),
+                "end_sec": segment.get("end_sec"),
+            }
+
+        def clamped_window(
+            source_id: str,
+            start_sec: float,
+            end_sec: float | None = None,
+        ) -> dict[str, Any] | None:
+            duration = duration_by_source.get(source_id, 0.0)
+            if duration <= 0.0:
+                return None
+            start = max(0.0, min(float(start_sec), max(0.0, duration - 0.05)))
+            if end_sec is None:
+                end = min(duration, start + MANUAL_LOCATOR_SECONDS)
+            else:
+                end = min(duration, max(start + 0.05, float(end_sec)))
+            if end - start > 30.0:
+                end = min(duration, start + 30.0)
+            if end <= start + 0.05 and duration > 0.1:
+                start = max(0.0, duration - min(MANUAL_LOCATOR_SECONDS, duration))
+                end = duration
+            if end <= start:
+                return None
+            return {
+                "source_audio_id": source_id,
+                "start_sec": start,
+                "end_sec": end,
+            }
+
+        suggested: dict[str, Any] | None = None
+        if (
+            previous_segment is not None
+            and next_segment is not None
+            and previous_segment.get("source_audio_id")
+            == next_segment.get("source_audio_id")
+        ):
+            source_id = str(previous_segment["source_audio_id"])
+            gap_start = float(previous_segment["end_sec"])
+            gap_end = float(next_segment["start_sec"])
+            if gap_end > gap_start:
+                suggested = clamped_window(
+                    source_id,
+                    max(0.0, gap_start - 1.0),
+                    gap_end + 1.0,
+                )
+            else:
+                suggested = clamped_window(
+                    source_id,
+                    max(0.0, gap_start - 1.0),
+                )
+        elif previous_segment is not None and previous_segment.get("source_audio_id"):
+            suggested = clamped_window(
+                str(previous_segment["source_audio_id"]),
+                max(0.0, float(previous_segment["end_sec"]) - 1.0),
+            )
+        elif next_segment is not None and next_segment.get("source_audio_id"):
+            suggested = clamped_window(
+                str(next_segment["source_audio_id"]),
+                max(0.0, float(next_segment["start_sec"]) - MANUAL_LOCATOR_SECONDS),
+            )
+
+        if suggested is None:
+            for part in parts:
+                if duration_by_source.get(str(part["source_audio_id"]), 0.0) > 0.0:
+                    suggested = clamped_window(str(part["source_audio_id"]), 0.0)
+                    break
+
+        if suggested is not None:
+            suggested_part = next(
+                (
+                    part
+                    for part in parts
+                    if part["source_audio_id"] == suggested["source_audio_id"]
+                ),
+                None,
+            )
+            if suggested_part is not None and suggested_part.get("availability") != "available":
+                fallback = next(
+                    (
+                        part
+                        for part in parts
+                        if part.get("availability") == "available"
+                        and duration_by_source.get(str(part["source_audio_id"]), 0.0) > 0.0
+                    ),
+                    None,
+                )
+                if fallback is not None:
+                    suggested = clamped_window(str(fallback["source_audio_id"]), 0.0)
+
+        return {
+            "parts": parts,
+            "suggested_window": suggested,
+            "previous": segment_view(previous_row, previous_segment),
+            "next": segment_view(next_row, next_segment),
+        }
+
     def get_clip(
         self,
         clip_id: str,
@@ -5035,6 +5318,7 @@ class AnnotationLibrary:
                     "review_status": review_data["review_status"],
                     "basis_proposal_id": review_data["basis_proposal_id"],
                     "basis_proposal_hash": review_data["basis_proposal_hash"],
+                    "segments_source": review_data.get("segments_source") or "alignment",
                     "segments": review_segments,
                     "segment_details": self._enrich_segments(
                         connection,
@@ -5122,6 +5406,11 @@ class AnnotationLibrary:
                     else None
                 ),
             )
+            manual_locator = self._manual_locator_context(
+                connection,
+                all_clip_rows,
+                clip_row,
+            )
 
             active = bool(queue_context["eligible"])
             return {
@@ -5177,6 +5466,7 @@ class AnnotationLibrary:
                 "queue": queue_context,
                 "label_options": label_options,
                 "label_defaults": label_defaults,
+                "manual_locator": manual_locator,
             }
 
     def review_resume(
@@ -5244,9 +5534,49 @@ class AnnotationLibrary:
         for row in all_rows:
             if not (
                 row["text_is_current"]
-                and self._is_active(row)
+                and self._is_queue_eligible(row)
                 and not row.get("skipped_at")
                 and row["review_revision"] is None
+            ):
+                continue
+            if current_key is not None and self._clip_sort_key(row) <= current_key:
+                continue
+            metrics = self._queue_metrics(row)
+            if self._matches_queue_filters(
+                row,
+                metrics,
+                filters,
+                target_kind=target_kind,
+            ):
+                return str(row["clip_id"])
+        return None
+
+    def next_needs_manual_clip_id(
+        self,
+        after_clip_id: str,
+        *,
+        target_kind: str | None = None,
+        queue_filters: QueueFilters | None = None,
+    ) -> str | None:
+        """Return the next book target that still needs a manual link."""
+        if target_kind is not None and target_kind not in ("paragraph", "direct_speech"):
+            raise AnnotationError("target_kind must be paragraph or direct_speech")
+        filters = queue_filters or QueueFilters()
+        if not isinstance(filters, QueueFilters):
+            raise AnnotationError("queue_filters must be QueueFilters")
+
+        with self._connection() as connection:
+            all_rows = self._fetch_clip_rows(connection)
+        current_row = next(
+            (row for row in all_rows if row["clip_id"] == after_clip_id),
+            None,
+        )
+        current_key = self._clip_sort_key(current_row) if current_row is not None else None
+        for row in all_rows:
+            if not (
+                row["text_is_current"]
+                and self._needs_manual_link(row)
+                and not row.get("skipped_at")
             ):
                 continue
             if current_key is not None and self._clip_sort_key(row) <= current_key:
@@ -5564,13 +5894,20 @@ class AnnotationLibrary:
                 c.recording_id,
                 c.target_id,
                 c.target_kind,
+                c.latest_state,
                 t.section_id,
                 p.paragraph_ordinal,
                 t.speech_ordinal,
                 v.display_number,
-                s.section_ordinal
+                s.section_ordinal,
+                pr.status AS proposal_status,
+                pr.reason AS proposal_reason,
+                bp.status AS basis_proposal_status,
+                bp.reason AS basis_proposal_reason
             FROM reviews rv
             JOIN clips c ON c.clip_id = rv.clip_id
+            LEFT JOIN proposals pr ON pr.proposal_id = c.current_proposal_id
+            LEFT JOIN proposals bp ON bp.proposal_id = rv.basis_proposal_id
             JOIN volumes v ON v.volume_id = c.volume_id
             JOIN targets t
               ON t.volume_id = c.volume_id
@@ -5605,6 +5942,7 @@ class AnnotationLibrary:
         for row in rows:
             review = {
                 "basis_proposal_id": row["basis_proposal_id"],
+                "segments_source": row.get("segments_source") or "alignment",
                 "segments": self._segment_list(row["segments_json"]),
                 "start_trimmed": bool(row.get("start_trimmed")),
                 "end_trimmed": bool(row.get("end_trimmed")),
@@ -5675,6 +6013,7 @@ class AnnotationLibrary:
         clip_id: str,
         *,
         segments: Sequence[dict[str, Any]] | None = None,
+        segments_source: str | None = None,
         start_trimmed: bool | None = None,
         end_trimmed: bool | None = None,
         role_id: str | None = None,
@@ -5691,6 +6030,7 @@ class AnnotationLibrary:
             return self._save_review_locked(
                 clip_id,
                 segments=segments,
+                segments_source=segments_source,
                 start_trimmed=start_trimmed,
                 end_trimmed=end_trimmed,
                 role_id=role_id,
@@ -5709,6 +6049,7 @@ class AnnotationLibrary:
         clip_id: str,
         *,
         segments: Sequence[dict[str, Any]] | None = None,
+        segments_source: str | None = None,
         start_trimmed: bool | None = None,
         end_trimmed: bool | None = None,
         role_id: str | None = None,
@@ -5723,14 +6064,51 @@ class AnnotationLibrary:
     ) -> dict[str, Any]:
         detail = self.get_clip(clip_id)
         current_proposal = detail["current_proposal"]
+        existing_review = detail.get("review")
         if current_proposal is None:
             raise AnnotationError("clip has no alignment proposal")
-        if current_proposal["status"] != "found" or not current_proposal["segments"]:
-            raise AnnotationError("current proposal has no audio intervals to review")
 
-        requested_segments = (
-            current_proposal["segments"] if segments is None else segments
-        )
+        if segments_source is None:
+            if isinstance(existing_review, dict):
+                effective_segments_source = str(
+                    existing_review.get("segments_source") or "alignment"
+                )
+            elif current_proposal["status"] == "found" and current_proposal["segments"]:
+                effective_segments_source = "alignment"
+            elif segments is not None:
+                effective_segments_source = "manual"
+            else:
+                effective_segments_source = "alignment"
+        else:
+            if not isinstance(segments_source, str) or segments_source.strip() not in REVIEW_SEGMENT_SOURCES:
+                raise AnnotationError(
+                    "segments_source must be one of "
+                    + ", ".join(REVIEW_SEGMENT_SOURCES)
+                )
+            effective_segments_source = segments_source.strip()
+
+        if segments is not None:
+            requested_segments = segments
+        elif (
+            segments_source == "alignment"
+            and current_proposal["status"] == "found"
+            and current_proposal["segments"]
+        ):
+            requested_segments = current_proposal["segments"]
+        elif isinstance(existing_review, dict):
+            requested_segments = existing_review["segments"]
+        elif current_proposal["status"] == "found" and current_proposal["segments"]:
+            requested_segments = current_proposal["segments"]
+        else:
+            raise AnnotationError("manual link requires at least one audio segment")
+
+        if effective_segments_source == "alignment" and (
+            current_proposal["status"] != "found"
+            or not current_proposal["segments"]
+        ):
+            raise AnnotationError(
+                "alignment segments require a found proposal with audio intervals"
+            )
         requested_start_trimmed = (
             None
             if start_trimmed is None
@@ -5789,6 +6167,21 @@ class AnnotationLibrary:
                 segments=requested_segments,
             )
             existing_data = dict(existing) if existing is not None else None
+            existing_segments_source = (
+                str(existing_data.get("segments_source") or "alignment")
+                if existing_data is not None
+                else ""
+            )
+            if (
+                existing_data is not None
+                and effective_segments_source == "manual"
+                and existing_segments_source == "manual"
+            ):
+                basis_proposal_id = str(existing_data["basis_proposal_id"])
+                basis_proposal_hash = str(existing_data["basis_proposal_hash"])
+            else:
+                basis_proposal_id = str(current_proposal["proposal_id"])
+                basis_proposal_hash = str(current_proposal["proposal_hash"])
             inherited = (
                 detail.get("label_defaults") or {}
                 if existing is None
@@ -5901,16 +6294,18 @@ class AnnotationLibrary:
                     """
                     INSERT INTO reviews(
                         clip_id, review_revision, review_status, basis_proposal_id,
-                        basis_proposal_hash, segments_json, start_trimmed, end_trimmed,
+                        basis_proposal_hash, segments_source, segments_json,
+                        start_trimmed, end_trimmed,
                         role_id, actor_id, role_evidence, cast_credit_id, scene_id,
                         quality_flags_json, notes, file, created_at, updated_at
-                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         clip_id,
                         review_status,
-                        current_proposal["proposal_id"],
-                        current_proposal["proposal_hash"],
+                        basis_proposal_id,
+                        basis_proposal_hash,
+                        effective_segments_source,
                         canonical_json(normalized_segments),
                         1 if effective_start_trimmed else 0,
                         1 if effective_end_trimmed else 0,
@@ -5956,6 +6351,7 @@ class AnnotationLibrary:
                         review_status = ?,
                         basis_proposal_id = ?,
                         basis_proposal_hash = ?,
+                        segments_source = ?,
                         segments_json = ?,
                         start_trimmed = ?,
                         end_trimmed = ?,
@@ -5972,8 +6368,9 @@ class AnnotationLibrary:
                     """,
                     (
                         review_status if review_status is not None else existing_data["review_status"],
-                        current_proposal["proposal_id"],
-                        current_proposal["proposal_hash"],
+                        basis_proposal_id,
+                        basis_proposal_hash,
+                        effective_segments_source,
                         canonical_json(normalized_segments),
                         1 if effective_start_trimmed else 0,
                         1 if effective_end_trimmed else 0,
@@ -6070,9 +6467,24 @@ class AnnotationLibrary:
             ).fetchall()
         cast_info = self.cast_summary()
 
-        alignment_active_rows = [row for row in current_rows if self._is_active(row)]
-        skipped_rows = [row for row in alignment_active_rows if row.get("skipped_at")]
-        active_rows = [row for row in alignment_active_rows if not row.get("skipped_at")]
+        active_rows = [
+            row
+            for row in current_rows
+            if self._is_queue_eligible(row) and not row.get("skipped_at")
+        ]
+        skipped_rows = [
+            row
+            for row in current_rows
+            if self._is_queue_eligible(row) and row.get("skipped_at")
+        ]
+        manual_linked_rows = [
+            row for row in current_rows if self._is_manual_linked(row)
+        ]
+        needs_manual_rows = [
+            row
+            for row in current_rows
+            if self._needs_manual_link(row) and not row.get("skipped_at")
+        ]
         not_found_reasons: Counter[str] = Counter()
         not_found_count = 0
         absent_count = 0
@@ -6186,8 +6598,10 @@ class AnnotationLibrary:
                 "not_found": not_found_count,
                 "absent": absent_count,
                 "not_found_reasons": dict(sorted(not_found_reasons.items())),
+                "manual_linked": len(manual_linked_rows),
+                "needs_manual": len(needs_manual_rows),
                 "segments": sum(
-                    len(json.loads(row["proposal_segments_json"])) for row in active_rows
+                    len(self._effective_segments(row)) for row in active_rows
                 ),
                 "trimmed": sum(
                     1
@@ -6197,7 +6611,7 @@ class AnnotationLibrary:
                 "cross_file": sum(
                     1
                     for row in active_rows
-                    if len(json.loads(row["proposal_segments_json"])) > 1
+                    if self._queue_metrics(row)["cross_file"]
                 ),
                 "reviewed": len(reviewed_all),
                 "active_reviewed": len(active_reviewed),
