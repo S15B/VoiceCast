@@ -74,10 +74,17 @@ function show(data,message=''){
   const name=document.createElement('b')
   name.textContent=first.name
   $('results').append(name)
+  if(typeof data.is_new_role==='boolean'){
+    const badge=document.createElement('span')
+    badge.className=data.is_new_role ? 'novelty new' : 'novelty'
+    badge.textContent=data.is_new_role ? 'Вероятно, новая роль' : 'Похоже на знакомую роль'
+    badge.title='Модель сравнивает голос с примерами ролей из обучения. Имя персонажа берётся из справочника.'
+    $('results').append(badge)
+  }
   const label=roleLabel(first.name,active?.path)
   if(label){
     const role=document.createElement('span')
-    role.textContent=label
+    role.textContent='Справочник · '+label
     $('results').append(role)
   }
   $('mode').textContent='Вероятный актёр'

@@ -42,6 +42,8 @@ section{border-top:2px solid var(--ink);padding-top:22px}
 .voice{margin-top:16px}
 #results b{display:block;font-size:clamp(26px,3vw,40px);margin-bottom:6px}
 #results{overflow-wrap:anywhere}
+#results .novelty{display:inline-block;margin:2px 0 8px;padding:4px 10px;border-radius:16px;background:#dceee6;color:#165641;font-size:15px;font-weight:600}
+#results .novelty.new{background:#ffeadc;color:#913310}
 #results span{display:block;color:var(--blue);font-size:17px;line-height:1.4}
 #ranking{margin-top:16px}
 #ranking summary{display:flex;align-items:center;gap:12px;padding:12px 0;color:var(--blue)}
